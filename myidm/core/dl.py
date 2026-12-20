@@ -212,6 +212,7 @@ class Task:
     policy: rec.Policy = field(default_factory=rec.Policy)
     phase: Optional[Callable[[str], None]] = None
     budget: rec.SpaceBudget = field(default_factory=rec.SpaceBudget)
+    expected: dict | None = None
     _index: rec.BlockIndex = field(default_factory=rec.BlockIndex)
     _last_space: float = 0
     _verified: bool = False
@@ -335,6 +336,8 @@ class Task:
         try:
             size, ranges, headers = await conn.negotiate()
             rec.check_type(headers, self.dest, self.url)
+            if self.expected:
+                rec.check_expected(headers,size,self.expected)
             if ranges and size <= 0:
                 raise DownloadError("文件大小未知，不能安全分段")
             self._origin = conn.url
@@ -352,7 +355,10 @@ class Task:
             record = await self._inspect(conn, size, ranges, headers)
             if not record:
                 original_dest = self.dest
-                picked = choose_filename(headers, conn.url, self.url, self.dest)
+                picked = self.dest.name if self.expected else choose_filename(headers, conn.url, self.url, self.dest)
+                if (self.dest.suffix.lower() in rec.BINARY and picked
+                        and Path(picked).suffix.lower() in {".json", ".html", ".htm", ".xhtml"}):
+                    raise rec.PreserveError("服务器返回提示文件，未按下载内容保存", "链接失效")
                 self.dest = unique_path(self.dest.with_name(picked or self.dest.name))
                 if self.renamed and self.dest != original_dest:
                     self.renamed(self.dest)
@@ -803,6 +809,9 @@ class Task:
                 await rec.complete_io(self._readback, {"blocks": self._index.snapshot(), "size": self.size})
             if self.checksum:
                 await rec.complete_io(self._verify, self.part_path)
+            if self.paused:
+                raise asyncio.CancelledError
+            await rec.complete_io(rec.check_download, self.part_path, self.dest, self._response, self.expected)
             if self.paused:
                 raise asyncio.CancelledError
             return self._finalize()

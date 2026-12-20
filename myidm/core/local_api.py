@@ -13,13 +13,13 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
-API_VERSION = "0.7.0-dev"
+API_VERSION = "1.0.1"
 MAX_BODY = 16 * 1024
 
 
 def api_config_path() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home())
-    return Path(base) / "myidm-v10-independent" / "api.json"
+    return Path(base) / "myidm-v101-independent" / "api.json"
 
 
 def load_or_create_api_config() -> dict:
@@ -182,6 +182,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "ok": True,
                 "name": "AeroGet",
                 "version": API_VERSION,
+                "handoff_protocol": 2,
                 "port": self.api.port,
             },
             origin,
@@ -195,7 +196,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._check_token(origin):
             return
         path = urlsplit(self.path).path
-        if path not in ("/add", "/batch", "/handoff/prepare", "/handoff/discard", "/handoff/start"):
+        if path not in ("/add", "/batch", "/handoff/prepare", "/handoff/discard", "/handoff/start", "/handoff/stage", "/handoff/status"):
             self._send_json(404, {"ok": False, "error": "not found"}, origin)
             return
         try:
@@ -220,6 +221,7 @@ class _Handler(BaseHTTPRequestHandler):
             payload = {
                 "_operation": path.rsplit("/", 1)[1],
                 "_received_at": received_at,
+                "expected": payload.get("expected"),
                 "ticket": payload.get("ticket"),
                 **({"url": payload["url"]} if "url" in payload else {}),
             }

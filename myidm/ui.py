@@ -1,4 +1,4 @@
-"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v1.0.0）。"""
+"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v1.0.1）。"""
 
 from __future__ import annotations
 
@@ -184,7 +184,7 @@ class Runner(QThread):
 class MainWindow(RecoveryControls, QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AeroGet · 下载管理器 v1.0.0")
+        self.setWindowTitle("AeroGet · 下载管理器 v1.0.1")
         self.setWindowIcon(QIcon(str(_ICON_PATH)))
         self._screen_hooked = False
         self._fit_available_screen(self.screen(), initial=True)
@@ -207,6 +207,12 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.bridge.renamed.connect(self._on_renamed)
         self.bridge.log.connect(self._log)
         self.handoff_gate = handoff.PrepareGate(self)
+        self.edge_progress=self._label("", "dim")
+        self.edge_progress.setTextFormat(Qt.PlainText)
+        self.edge_progress.hide()
+        self.statusBar().addWidget(self.edge_progress,1)
+        self.statusBar().setSizeGripEnabled(False)
+        self.statusBar().hide()
         self.bridge.handoff_preflight.connect(self._on_handoff_preflight, Qt.QueuedConnection)
         self.bridge.external_added.connect(self._on_external_add)
         self.e_dir.setText(str(self.download_dir))
@@ -214,6 +220,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self._pulse = QTimer(self)
         self._pulse.timeout.connect(lambda: self.summary(True))
         self._pulse.timeout.connect(lambda: self.recover_due())
+        self._pulse.timeout.connect(self.handoff_gate.tick)
         self._pulse.start(500)
         self.summary()
         self.api_config = load_or_create_api_config()
@@ -375,7 +382,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         left.addSpacing(10)
         foot = QHBoxLayout()
         foot.setContentsMargins(11, 0, 10, 0)
-        foot.addWidget(self._label("v1.0.0", "version"))
+        foot.addWidget(self._label("v1.0.1", "version"))
         foot.addStretch()
         self.btn_theme = self._btn("", "sun", self.toggle_theme, tip="切换主题")
         foot.addWidget(self.btn_theme)
@@ -1455,7 +1462,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                     deadline = handoff.prepare_deadline(payload)
                 self.handoff_gate.begin(payload, fut, deadline)
                 return
-            if payload.get("_operation") in ("start", "discard"):
+            if payload.get("_operation") in ("start", "discard", "stage", "status"):
                 fut.set_result(handoff.receive(self, payload, Item))
                 return
             if payload.get("_operation") == "batch":
@@ -1546,7 +1553,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 "1. 在 Edge 打开 edge://extensions，开启“开发人员模式”\n"
                 f"2. 点“加载已解压的扩展”，选择 {Path(__file__).resolve().parent / 'extension'} 文件夹\n"
                 "3. 打开扩展选项，填入上面的端口和 Token，点“测试连接”\n"
-                "4. 右键选择「用 AeroGet 下载」，或点击扩展提取当前页链接。\n5. 如需自动接管，请在扩展选项开启并设置规则。"
+                "4. 右键选择「用 AeroGet 下载」，或点击扩展提取当前页链接。\n5. 自动接管请使用随包 1.0.1 扩展。FlClash 请开启系统代理后选择「跟随系统代理」。"
             )
         )
         layout.addStretch(1)
@@ -1921,15 +1928,23 @@ def main() -> int:
         try:
             import ctypes
 
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AeroGet.Independent.V10")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AeroGet.Independent.V101")
         except Exception:  # noqa: BLE001
             pass
     app = QApplication.instance() or QApplication([])
     app.setStyle("Fusion")
     app.setWindowIcon(QIcon(str(_ICON_PATH)))
-    win = MainWindow()
-    win.show()
-    return app.exec()
+    from .instance import ProfileLock
+    guard=ProfileLock(api_config_path().parent)
+    if not guard.acquire():
+        return 0
+    try:
+        win = MainWindow()
+        guard.attach(win)
+        win.show()
+        return app.exec()
+    finally:
+        guard.release()
 
 
 if __name__ == "__main__":

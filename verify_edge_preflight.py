@@ -101,7 +101,7 @@ class FixtureHTTP(BaseHTTPRequestHandler):
                 return
         headers = {"Content-Type":"application/zip", "Accept-Ranges":"bytes", "ETag":'"local"'}
         if native and CONTROL:
-            headers["Content-Type"]="application/x-aeroget-test"
+            headers["Content-Type"]="application/octet-stream"
         else:
             presented = name if native else "allowed.zip"
             headers["Content-Disposition"]=f"attachment; filename={presented}"
@@ -183,11 +183,11 @@ def drive_edge(root, desktop_port, desktop_token, origin, sha, want_switch, swit
               globalThis.preflightAudit=[];
               globalThis.preflightQaRelease=false;
               const saved = postHandoff;
-              postHandoff = async (cfg, stage, ticket, url) => {
+              postHandoff = async (cfg, stage, ticket, url, metadata) => {
                 const started = performance.now();
                 let ok = false;
                 let result;
-                try { result = await saved(cfg, stage, ticket, url); ok = true; }
+                try { result = await saved(cfg, stage, ticket, url, metadata); ok = true; }
                 finally { preflightAudit.push({stage, url, ticket, ok, elapsed:performance.now()-started}); }
                 if (stage === "prepare" && (url.endsWith("/allowed.zip") || url.endsWith("/allowed.agt7"))) {
                   const until=performance.now()+2100;
@@ -316,7 +316,7 @@ def main():
                 assert item.ticket == summary[FILES[2]][2] and item.proxy == expected_proxy
                 assert switched.is_set() and not alternate.requests, alternate.requests
                 assert window.selected_proxy() != expected_proxy, "the temporary proxy did not actually change"
-                assert item.dest.name == "allowed.zip" and item.dest.parent == desktop
+                assert item.dest.name == FILES[2] and item.dest.parent == desktop
                 assert item.dest.read_bytes() == data
                 assert list(desktop.iterdir()) == [item.dest]
                 assert not list((config_parent / "pending").glob("*.json")), "preflight left a pending receipt"
@@ -343,3 +343,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

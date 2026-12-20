@@ -1,22 +1,24 @@
 "use strict";
 
-// Phase 1 is durable, inert storage. Only a successful Edge cancellation unlocks phase 2.
+// Keep Edge paused until a complete verified file exists. Publish only after cancellation.
 const running = new Set();
 const PREFIX = "aeroget.pending.";
 const RETRY = "aeroget.retry";
 
-async function postHandoff(cfg, action, ticket, url) {
+async function postHandoff(cfg, action, ticket, url, metadata) {
   if (!cfg.token) throw new Error("未连接桌面端");
   const response = await fetch("http://127.0.0.1:" + cfg.port + "/handoff/" + action, {
     method: "POST", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(3500),
     headers: {"Content-Type": "application/json", "X-AeroGet-Token": cfg.token},
-    body: JSON.stringify({ticket, url})
+    body: JSON.stringify({ticket, url, expected: metadata})
   });
   const data = await response.json();
   const expected = {prepare:"accepted", discard:"discarded", start:"started"}[action];
-  if (!response.ok || data.ok !== true || data.ticket !== ticket || data.status !== expected) {
+  if (!response.ok || data.ok !== true || data.ticket !== ticket || data.protocol !== 2 ||
+      (expected ? data.status !== expected : !["staging", "ready"].includes(data.status))) {
     throw new Error("桌面端未确认交接");
   }
+  return data;
 }
 
 async function current(id) {
@@ -54,7 +56,11 @@ async function finishHandoff(entry, cfg) {
 async function retryHandoffs() {
   const store = await chrome.storage.local.get(null);
   for (const [key, entry] of Object.entries(store)) {
-    if (!key.startsWith(PREFIX) || running.has(entry.id)) continue;
+    if (!key.startsWith(PREFIX)) continue;
+    if (running.has(entry.id)) {
+      await retryLater();
+      continue;
+    }
     running.add(entry.id);
     try {
       await finishHandoff(entry, await getConfig());
@@ -87,7 +93,10 @@ async function takeOver(created) {
     const ticket = crypto.randomUUID().replaceAll("-", "");
     // No native download changes before the desktop acknowledges a saved copy.
     try {
-      await postHandoff(cfg, "prepare", ticket, url);
+      await postHandoff(cfg, "prepare", ticket, url, {
+        protocol: 2, size: item.totalBytes, mime: item.mime || "",
+        name: item.filename.split(/[\\/]/).pop()
+      });
     } catch {
       await postHandoff(cfg,"discard",ticket).catch(() => {});
       return;
@@ -107,6 +116,29 @@ async function takeOver(created) {
     const held = await current(item.id);
     if (!held || !held.paused || held.state !== "in_progress" || held.startTime !== item.startTime) {
       throw new Error("Edge 未暂停");
+    }
+    entry.phase = "staging";
+    await record(entry);
+    let result = await postHandoff(cfg, "stage", ticket);
+    let progressAt = Date.now(), bytes = 0;
+    for (;;) {
+      const active = await current(item.id);
+      const now = await chrome.storage.local.get({...AUTO_DEFAULTS, ...DEFAULTS});
+      if (!active || !active.paused || active.startTime !== item.startTime ||
+          active.filename !== item.filename || active.totalBytes !== item.totalBytes ||
+          (active.finalUrl || active.url) !== url || !now.autoEnabled ||
+          Number(now.port) !== cfg.port || now.token !== cfg.token ||
+          !matchDownload({...active, paused:false}, compileRules(now))) {
+        throw new Error("下载或接管设置已变化");
+      }
+      if (result.status === "ready") break;
+      if (result.done > bytes) {
+        progressAt = Date.now();
+        bytes = result.done;
+      }
+      if (Date.now() - progressAt > 90000) throw new Error("等待桌面下载超时");
+      await new Promise(resolve => setTimeout(resolve, 500));
+      result = await postHandoff(cfg, "status", ticket);
     }
     entry.phase = "cancel";
     await record(entry);

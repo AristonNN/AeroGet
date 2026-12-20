@@ -22,7 +22,16 @@ from .core import recovery
 
 
 def contents(path):
-    return hashlib.sha256(path.encode()).digest() * 1024
+    data = hashlib.sha256(path.encode()).digest() * 1024
+    if path.endswith(".zip"):
+        import io
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr(zipfile.ZipInfo("sample.dat", (2024, 1, 1, 0, 0, 0)), data)
+        return buf.getvalue()
+    return data
 
 
 class Files(BaseHTTPRequestHandler):
@@ -95,6 +104,20 @@ class Desktop(unittest.TestCase):
         future = self.pool.submit(request)
         self.wait(future.done)
         return future.result()
+
+    def metadata(self, index=0):
+        name = self.urls[index].split("/")[-1]
+        return dict(protocol=2, size=len(contents("/" + name)), mime="application/zip", name=name)
+
+    def stage(self, uid="a"):
+        payload = {"ticket": uid * 32}
+        code, result = self.post("/handoff/stage", payload)
+        self.assertEqual(code, 200, result)
+        limit = time.monotonic() + 10
+        while result["status"] == "staging" and time.monotonic() < limit:
+            code, result = self.post("/handoff/status", payload)
+            self.assertEqual(code, 200, result)
+        self.assertEqual(result["status"], "ready", result)
 
 
 class BatchTests(Desktop):

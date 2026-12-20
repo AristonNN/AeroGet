@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AeroGet 下载助手（Edge）",
-  "version": "0.7.0",
+  "version": "1.0.1",
   "description": "右键下载、提取当前页面链接，可按类型、大小与网站选择自动接管。",
   "permissions": [
     "contextMenus",

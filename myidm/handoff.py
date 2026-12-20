@@ -3,23 +3,24 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import InvalidStateError
-from dataclasses import dataclass, field
 import hashlib
 import math
-from pathlib import Path
+import os
 import re
 import socket
 import ssl
 import threading
 import time
+from concurrent.futures import InvalidStateError
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from PySide6.QtCore import QTimer
 
 from . import batch
-from .core import net
+from .core import net, recovery
 from .core import proxy as routes
-from .core import recovery
+from .core.dl import RateLimiter, Task, safe_filename
 
 PREFLIGHT_TIMEOUT = 2.2
 REPLY_GRACE = 0.25
@@ -27,7 +28,7 @@ REPLY_GRACE = 0.25
 # In particular, an OS resolver that will not cancel cannot create an unbounded backlog.
 _MAX_PREFLIGHTS = 3
 _SLOTS = threading.BoundedSemaphore(_MAX_PREFLIGHTS)
-_PROOF = "anonymous-get-v1"
+_PROOF = "verified-file-v2"
 _QUEUED = "\u6392\u961f"
 _DONE = "\u5b8c\u6210"
 _CANCELED = "\u5df2\u53d6\u6d88"
@@ -38,7 +39,7 @@ def _error(message, code):
 
 
 def _reply(ticket, status):
-    return {"ok": True, "status": status, "ticket": ticket}
+    return {"ok": True, "protocol": 2, "status": status, "ticket": ticket}
 
 
 def _settle(future, result):
@@ -96,7 +97,12 @@ def _existing_completion(rows, record):
         if item.status != _DONE or str(item.dest) not in expected or not _same_identity(item, record):
             continue
         try:
-            if item.done == item.total and item.total > 0 and item.dest.is_file() and item.dest.stat().st_size == item.total:
+            if (
+                item.done == item.total
+                and item.total == record["expected"]["size"]
+                and item.dest.is_file()
+                and item.dest.stat().st_size == item.total
+            ):
                 return True
         except OSError:
             pass
@@ -118,13 +124,39 @@ def _snapshot(win, payload, ticket):
         proxy = win.selected_proxy()
         item = win._incoming(url, proxy)
         record = {
-            "url": url, "dest": str(item.dest), "conns": item.conns,
-            "limit_kb": item.limit_kb, "proxy": proxy, "proxy_mode": routes.mode_of(proxy),
+            "url": url,
+            "dest": str(item.dest),
+            "conns": item.conns,
+            "limit_kb": item.limit_kb,
+            "proxy": proxy,
+            "proxy_mode": routes.mode_of(proxy),
         }
-    # A Task re-resolves the dynamic Windows route on launch; do not promise it
-    # is identical to the preflight. Manual downloads retain their original behavior.
-    if proxy == routes.SYSTEM or (proxy is not None and routes.parse(proxy).auth is not None):
-        raise ValueError("automatic handoff requires direct or an anonymous fixed proxy")
+    # Use the same fail-closed Route as a normal desktop download. A system
+    # port change triggers revalidation rather than a switch to direct.
+    if proxy and proxy != routes.SYSTEM and routes.parse(proxy).auth is not None:
+        raise ValueError("automatic handoff requires an anonymous proxy")
+    incoming = payload.get("expected")
+    if not isinstance(incoming, dict) or incoming.get("protocol") != 2:
+        raise ValueError("自动接管需要 1.0.1 扩展")
+    size, name, mime = incoming.get("size"), incoming.get("name"), incoming.get("mime", "")
+    if type(size) != int or not 0 < size < 2**53 or not isinstance(name, str) or not isinstance(mime, str):
+        raise ValueError("文件信息不完整")
+    if (
+        not name
+        or safe_filename(name) != name
+        or len(name) > 240
+        or getattr(os.path, "isreserved", lambda _: False)(name)
+    ):
+        raise ValueError("文件名不可用")
+    expected = {"size": size, "mime": mime.partition(";")[0].strip().lower(), "name": name}
+    if data:
+        if any(record["expected"].get(k) != v for k, v in expected.items()) or record.get("ready"):
+            raise ValueError("交接信息已变化")
+    else:
+        record["dest"] = str(win._unique_for_items(Path(record["dest"]).with_name(name)))
+        record["expected"] = expected
+    if ticket in win.handoff_gate.jobs:
+        raise ValueError("交接进行中")
     _same_identity_matches(win, record)
     return url, proxy, path, record
 
@@ -137,7 +169,8 @@ async def preflight(url, proxy):
         if size <= 0 or headers.get("content-encoding", "identity").lower() not in ("identity", ""):
             raise ValueError("unverifiable response length or encoding")
         if headers.get("content-type", "").split(";", 1)[0].strip().lower() in (
-            "text/html", "application/xhtml+xml",
+            "text/html",
+            "application/xhtml+xml",
         ):
             raise ValueError("expected a file but received a document")
         if not ranges:
@@ -146,6 +179,7 @@ async def preflight(url, proxy):
             if headers.get("transfer-encoding") or conn.reader is None:
                 raise ValueError("unverifiable response framing")
             await conn.reader.readexactly(1)
+        return size, headers
     finally:
         conn.discard()
 
@@ -170,6 +204,39 @@ class PrepareGate:
         self.win = win
         self.active = {}
         self.revoked = {}
+        self.jobs = {}
+
+    def tick(self):
+        now = time.monotonic()
+        for ticket, job in list(self.jobs.items()):
+            if now - job.heartbeat > 25:
+                self.abort(ticket)
+                try:
+                    _pending_path(self.win, ticket).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self.win.statusBar().setVisible(bool(self.jobs))
+        self.win.edge_progress.setVisible(bool(self.jobs))
+        if self.jobs:
+            job = next(iter(self.jobs.values()))
+            count = job.task.done_bytes if job.task else 0
+            percent = min(100, 100 * count / job.row["expected"]["size"])
+            self.win.edge_progress.setText(
+                f"Edge 暂停中 · 正在下载并校验 {job.row['expected']['name']}  {percent:.1f}%   共 {len(self.jobs)} 项"
+            )
+
+    def abort(self, ticket):
+        job = self.jobs.pop(ticket, None)
+        if job:
+            job.stopped = True
+
+            def stop():
+                if job.running:
+                    job.running.cancel()
+                else:
+                    _clean(job.row, ticket)
+
+            self.win.runner.loop.call_soon_threadsafe(stop)
 
     def _revoke(self, ticket):
         now = time.monotonic()
@@ -190,12 +257,15 @@ class PrepareGate:
         return True
 
     def discard(self, ticket):
+        self.abort(ticket)
         self._revoke(ticket)
         req = self.active.get(ticket)
         if req is not None and self._detach(req):
             _settle(req.future, _error("handoff preflight discarded", 409))
 
     def close(self):
+        for ticket in list(self.jobs):
+            self.abort(ticket)
         for ticket in list(self.active):
             self.discard(ticket)
 
@@ -233,7 +303,9 @@ class PrepareGate:
             timer.setSingleShot(True)
             timer.timeout.connect(lambda: self._expire(req))
             timer.start(max(1, math.ceil((deadline - time.monotonic()) * 1000)))
-            threading.Thread(target=self._probe, args=(req,), name="aeroget-handoff-preflight", daemon=True).start()
+            threading.Thread(
+                target=self._probe, args=(req,), name="aeroget-handoff-preflight", daemon=True
+            ).start()
         except Exception:
             _SLOTS.release()
             self._detach(req)
@@ -259,7 +331,15 @@ class PrepareGate:
             loop.getaddrinfo = resolve
             check_deadline()
             async with asyncio.timeout(max(0, req.deadline - time.monotonic())):
-                await preflight(req.url, req.proxy)
+                metadata = await preflight(req.url, req.proxy)
+                check_deadline()
+                size, headers = metadata
+                expected = req.record["expected"]
+                recovery.check_expected(headers, size, expected)
+                recovery.check_type(headers, Path(req.record["dest"]), req.url)
+                tag = headers.get("etag", "")
+                if tag.startswith('"') and tag.endswith('"'):
+                    expected["etag"] = tag
             check_deadline()
 
         failure = None
@@ -274,7 +354,7 @@ class PrepareGate:
         except socket.gaierror:
             failure = _error("desktop could not resolve the download host", 409)
         except routes.Unavailable:
-            failure = _error("desktop fixed proxy could not reach the source", 409)
+            failure = _error("desktop proxy could not reach the source", 409)
         except Exception:
             failure = _error("desktop could not verify the download source", 409)
         finally:
@@ -292,6 +372,8 @@ class PrepareGate:
             _settle(req.future, _error("handoff preflight expired", 408))
             return
         if failure is not None:
+            if req.proxy == routes.SYSTEM:
+                self.win._log("Edge 预检未通过，已保留浏览器下载 · " + routes.describe(req.proxy, req.url))
             _settle(req.future, failure)
             return
         try:
@@ -315,18 +397,181 @@ class PrepareGate:
             _settle(req.future, _error("handoff staging could not be persisted", 500))
 
 
+def _file(row, ticket):
+    dest = Path(row["dest"])
+    return dest.parent / (".aeroget-" + ticket) / ("verified" + dest.suffix)
+
+
+def _clean(row, ticket):
+    # Never remove the user's destination or other files in the folder.
+    target = _file(row, ticket)
+    for name in (target, *recovery.sidecars(target)):
+        try:
+            name.unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        target.parent.rmdir()
+    except OSError:
+        pass
+
+
+def _save(path, row):
+    recovery.store(path, {"items": [row]}, "items", rotate=False)
+
+
+class Stage:
+    def __init__(self, win, row, ticket):
+        self.row = row
+        self.ticket = ticket
+        self.target = _file(row, ticket)
+        self.heartbeat = time.monotonic()
+        self.stopped = False
+        self.task = self.running = None
+        self.policy = win.policy
+        self.budget = win.budget
+        self.limiter = RateLimiter(row["limit_kb"] * 1024) if row["limit_kb"] else win.global_limiter
+        self.future = win.runner.submit(self.run())
+
+    async def run(self):
+        self.running = asyncio.current_task()
+        try:
+            for attempt in range(3):
+                if self.stopped:
+                    raise asyncio.CancelledError
+                proxy = routes.from_record(self.row)
+                self.task = Task(
+                    self.row["url"],
+                    self.target,
+                    proxy=proxy,
+                    conns=self.row["conns"],
+                    expected=self.row["expected"],
+                    budget=self.budget,
+                    policy=self.policy,
+                    limiter=self.limiter,
+                    retries=1,
+                )
+                try:
+                    result = await self.task.run()
+                    if result != self.target:
+                        raise ValueError("临时文件名冲突")
+                    return
+                except (OSError, asyncio.IncompleteReadError) as exc:
+                    status, delay = self.policy.decide(exc, proxy, attempt)
+                    if status != "等待代理" or attempt == 2:
+                        raise
+                    await asyncio.sleep(max(0.4, delay))
+        finally:
+            self.running = None
+            if self.stopped:
+                _clean(self.row, self.ticket)
+
+
+def _stage(win, action, ticket, path, row):
+    gate = win.handoff_gate
+    if row.get("ready"):
+        if row.get("duplicate"):
+            if not _existing_completion(_related_rows(win, row), row):
+                return _error("已有任务的文件不可用", 409)
+        elif not _identical(_file(row, ticket), row):
+            return _error("暂存文件已变化", 409)
+        return _reply(ticket, "ready")
+    job = gate.jobs.get(ticket)
+    if not job:
+        if action != "stage" or row.get("staging"):
+            raise ValueError("暂存已中断")
+        if len(gate.jobs) >= min(_MAX_PREFLIGHTS, win.sp_tasks.value()):
+            return _error("接管任务已满", 503)
+        # Do not let a second request start another copy for the same URL.
+        if any(j.row["url"] == row["url"] for j in gate.jobs.values()):
+            return _error("同一文件正在交接", 409)
+        if row.get("already_present"):
+            if not _existing_completion(_related_rows(win, row), row):
+                return _error("已有下载尚未完成", 409)
+            row.update(ready=True, duplicate=True)
+            _save(path, row)
+            return _reply(ticket, "ready")
+        if _related_rows_active(win, row):
+            return _error("已有相同任务", 409)
+        dest = _file(row, ticket)
+        dest.parent.mkdir(exist_ok=False)
+        row["staging"] = True
+        try:
+            _save(path, row)
+            job = gate.jobs[ticket] = Stage(win, row, ticket)
+        except Exception:
+            _clean(row, ticket)
+            raise
+        win._log(f"Edge 暂停等待校验 · {row['expected']['name']}")
+    job.heartbeat = time.monotonic()
+    if not job.future.done():
+        return dict(_reply(ticket, "staging"), done=job.task.done_bytes if job.task else 0)
+    gate.jobs.pop(ticket, None)
+    try:
+        job.future.result()
+        if _related_rows_active(win, row):
+            raise ValueError("出现同名任务")
+        stat = job.target.stat()
+        if stat.st_size != row["expected"]["size"]:
+            raise ValueError("文件长度发生变化")
+        row.update(ready=True, file_id=[stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns])
+        _save(path, row)
+        return _reply(ticket, "ready")
+    except Exception as exc:
+        win._log(f"Edge 交接未完成，退回浏览器 · {type(exc).__name__}")
+        _clean(row, ticket)
+        path.unlink(missing_ok=True)
+        return _error("下载或校验失败，请保留原生下载", 409)
+
+
+def _related_rows_active(win, row):
+    return any(it.status != _DONE for it in _related_rows(win, row))
+
+
+def _identical(candidate, row):
+    stat = candidate.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns] == row["file_id"]
+
+
+def _publish(win, path, row, ticket):
+    source = _file(row, ticket)
+    dest = Path(row.get("publishing") or row["dest"])
+    if source.exists():
+        if not _identical(source, row):
+            raise ValueError("暂存文件已变化")
+        dest = win._unique_for_items(dest)
+        row["publishing"] = str(dest)
+        _save(path, row)
+        if os.name == "nt":
+            os.rename(source, dest)
+        else:
+            os.link(source, dest)
+            source.unlink()
+    elif not row.get("publishing") or not _identical(dest, row):
+        raise ValueError("交接文件无法确认")
+    _clean(row, ticket)
+    return dest
+
+
 def receive(win, payload, item_type):
     action = payload["_operation"]
     ticket = _ticket(payload)
     path = _pending_path(win, ticket)
     folder = path.parent
     if action == "discard":
+        if path.exists():
+            data, _ = recovery.read_record(path, "items")
+            old = data["items"][0]
+            if old.get("publishing"):
+                return _error("文件已交付，不能撤销", 409)
+            if ticket not in win.handoff_gate.jobs and old.get("staging"):
+                _clean(old, ticket)
         win.handoff_gate.discard(ticket)
         path.unlink(missing_ok=True)
         return _reply(ticket, "discarded")
     if win._queue_read_error:
         raise ValueError("desktop queue is unavailable")
-    if action != "start":
+    if action not in ("start", "stage", "status"):
         raise ValueError("handoff was not accepted")
     # The shipped extension sends only the high-entropy ticket on start.
     # If a client *does* send a URL, require its canonical identity to match.
@@ -352,38 +597,45 @@ def receive(win, payload, item_type):
     row = data["items"][0]
     if row.get("preflight") != _PROOF or (supplied is not None and supplied != row["url"]):
         raise ValueError("handoff has no matching desktop preflight")
-    related = _related_rows(win, row)
-    equivalent_active = any(_ongoing(it) and _same_identity(it, row) for it in related)
-    completed_match = _existing_completion(related, row)
-    if not (equivalent_active or completed_match) and any(it.status != _DONE for it in related):
-        # Edge may already be cancelled. Keep the staged attempt for recovery,
-        # but never acknowledge a newly competing download of another identity.
-        return _error("desktop has a conflicting task; verified handoff staging was retained", 409)
-    if not (equivalent_active or completed_match):
+    if action != "start":
+        return _stage(win, action, ticket, path, row)
+    if _related_rows_active(win, row):
+        return _error("仍有同地址任务，请稍后重试", 409)
+    if not row.get("ready"):
+        raise ValueError("文件尚未校验，不能提交")
+    if row.get("duplicate"):
+        if not _existing_completion(_related_rows(win, row), row):
+            return _error("原任务未完成，保留交接", 409)
+    else:
+        dest = _publish(win, path, row, ticket)
         it = item_type(
             url=row["url"],
-            dest=win._unique_for_items(Path(row["dest"])),
+            dest=dest,
             proxy=routes.from_record(row),
             conns=row["conns"],
             limit_kb=row["limit_kb"],
             ticket=ticket,
+            status=_DONE,
+            total=row["expected"]["size"],
+            done=row["expected"]["size"],
         )
         win.items.append(it)
         if not win._save_queue():
             win.items.pop()
-            raise OSError("desktop queue could not be saved; staging remains")
+            raise OSError("队列写入失败，保留交接记录")
         win.table.insertRow(len(win.items) - 1)
         win._refresh_row(len(win.items) - 1)
-        win._log(f"Edge handoff: {it.dest.name}")
-        win._schedule()
-    else:
+        win._log(f"Edge 下载校验通过 · {dest.name}")
+        win.summary()
+    if row.get("duplicate"):
         prior, _ = recovery.read_record(receipts, "items")
         tickets = [t for t in (prior or {}).get("tickets", []) if t != ticket][-255:] + [ticket]
         previous = (prior or {}).get("url_hashes", {})
         bindings = {t: previous[t] for t in tickets if isinstance(previous, dict) and t in previous}
         # Preserve retry identity without retaining another copy of a possibly signed URL.
         bindings[ticket] = hashlib.sha256(row["url"].encode("utf-8")).hexdigest()
-        recovery.store(receipts, {"items": [], "tickets": tickets, "url_hashes": bindings}, "items", rotate=False)
+        recovery.store(
+            receipts, {"items": [], "tickets": tickets, "url_hashes": bindings}, "items", rotate=False
+        )
     path.unlink(missing_ok=True)
     return _reply(ticket, "started")
-

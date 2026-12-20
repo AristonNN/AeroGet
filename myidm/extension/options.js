@@ -64,6 +64,11 @@ async function test() {
         ? "Token 错误"
         : (data.error || `HTTP ${resp.status}`));
     }
+    if (data.handoff_protocol !== 2) {
+      $status.textContent = "已连接旧版桌面端。自动接管需要 AeroGet 1.0.1，下载将保留在 Edge。";
+      $status.style.color = "#d97706";
+      return;
+    }
     $status.textContent = `连接成功：${data.name} ${data.version}（端口 ${data.port}）`;
     $status.style.color = "#22c55e";
   } catch (err) {

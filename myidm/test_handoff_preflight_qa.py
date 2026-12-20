@@ -1,10 +1,12 @@
 """Authenticated loopback checks around the asynchronous handoff gate."""
+
 import asyncio
 import threading
 from unittest.mock import patch
 
 from . import handoff
-from .core import proxy as routes, recovery
+from .core import proxy as routes
+from .core import recovery
 from .test_batch import Desktop
 
 
@@ -13,19 +15,20 @@ class PreflightGateQA(Desktop):
         payload = {"ticket": uid * 32}
         if action == "prepare":
             payload["url"] = self.urls[0]
+            payload["expected"] = self.metadata()
         return self.post("/handoff/" + action, payload)
 
     def pending(self, uid="a"):
         return self.win._queue_file().parent / "pending" / (uid * 32 + ".json")
 
-    def test_dynamic_system_route_declines_without_worker_or_item(self):
-        fake = routes.WindowsSettings("127.0.0.1:65501")
-        with patch.object(routes, "windows_settings", return_value=fake), patch.object(handoff, "preflight") as run:
+    def test_unavailable_system_route_declines(self):
+        with patch.object(
+            routes, "windows_settings", side_effect=routes.Unavailable("Windows 系统代理未启用")
+        ):
             self.win.proxy_mode.setCurrentIndex(self.win.proxy_mode.findData("system"))
             status, body = self.request("prepare")
-            self.assertEqual(status, 400, body)
-            self.assertIsNot(body.get("ok"), True)
-            run.assert_not_called()
+            self.assertEqual(status, 409, body)
+            self.assertFalse(body.get("ok"))
         self.assertFalse(self.win.items)
         self.assertFalse(self.pending().exists())
 
@@ -33,8 +36,14 @@ class PreflightGateQA(Desktop):
         self.assertEqual(self.request("prepare")[1]["status"], "accepted")
         self.assertTrue(self.pending().is_file())
         with patch.object(self.win, "_schedule") as schedule:
-            code, reply = self.post("/add", {
-                "url":self.urls[0], "page_url":self.base + "/local-fixture", "user_agent":"isolated-other-item"})
+            code, reply = self.post(
+                "/add",
+                {
+                    "url": self.urls[0],
+                    "page_url": self.base + "/local-fixture",
+                    "user_agent": "isolated-other-item",
+                },
+            )
             self.assertEqual(code, 200, reply)
             self.assertEqual(len(self.win.items), 1)
             other = self.win.items[0]
@@ -63,7 +72,10 @@ class PreflightGateQA(Desktop):
                 # expiry anyway; the expired authorization must be ignored.
                 return
 
-        with patch.object(handoff, "PREFLIGHT_TIMEOUT", .3), patch.object(handoff, "preflight", slow_success):
+        with (
+            patch.object(handoff, "PREFLIGHT_TIMEOUT", 0.3),
+            patch.object(handoff, "preflight", slow_success),
+        ):
             code, body = self.request("prepare")
             self.assertEqual(code, 408, body)
             self.assertTrue(attempted.is_set())
@@ -75,17 +87,30 @@ class PreflightGateQA(Desktop):
     def test_legacy_receipt_without_preflight_cannot_start(self):
         marker = self.pending()
         marker.parent.mkdir(parents=True, exist_ok=True)
-        recovery.store(marker, {"items":[{
-            "url": self.urls[0], "dest":str(self.root / "legacy.zip"),
-            "conns":1, "limit_kb":0, "proxy":None, "proxy_mode":"direct",
-        }]}, "items", rotate=False)
+        recovery.store(
+            marker,
+            {
+                "items": [
+                    {
+                        "url": self.urls[0],
+                        "dest": str(self.root / "legacy.zip"),
+                        "conns": 1,
+                        "limit_kb": 0,
+                        "proxy": None,
+                        "proxy_mode": "direct",
+                    }
+                ]
+            },
+            "items",
+            rotate=False,
+        )
         self.assertEqual(self.request("start")[0], 400)
         self.assertTrue(marker.is_file())
         self.assertFalse(self.win.items)
 
     def test_wrong_explicit_url_cannot_replace_a_ticket_preflight(self):
         self.assertEqual(self.request("prepare")[1]["status"], "accepted")
-        code, body = self.post("/handoff/start", {"url":self.urls[1], "ticket":"a"*32})
+        code, body = self.post("/handoff/start", {"url": self.urls[1], "ticket": "a" * 32})
         self.assertEqual(code, 400, body)
         self.assertFalse(self.win.items)
         self.assertTrue(self.pending().is_file())

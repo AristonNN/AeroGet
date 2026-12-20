@@ -228,6 +228,10 @@ def origin(url):
 
 def check_type(headers, dest, original):
     mime = headers.get("content-type", "").lower().partition(";")[0].strip()
+    if is_json(mime) and (
+        dest.suffix.lower() in BINARY or Path(urlsplit(original).path).suffix.lower() in BINARY
+    ):
+        raise PreserveError("服务器返回 JSON，和所需文件格式不符，已停止下载", "链接失效")
     if mime in ("text/html", "application/xhtml+xml") and not any(
         p.lower().endswith((".html", ".htm", ".xhtml")) for p in (dest.name, urlsplit(original).path)
     ):
@@ -380,3 +384,78 @@ def copy_partial(source: Path, dest: Path):
         for b in copied:
             b.unlink(missing_ok=True)
         raise
+
+
+BINARY = frozenset(
+    ".zip .7z .rar .iso .exe .msi .pdf .mp4 .webm .bin .gz .tar .xz .docx .pptx .xlsx .apk .dmg .img .mp3 .mov .avi .mkv".split()
+)
+GENERIC = {
+    "",
+    "application/octet-stream",
+    "application/x-download",
+    "binary/octet-stream",
+    "application/force-download",
+}
+
+
+def is_json(mime):
+    return mime in ("text/json", "application/json") or mime.endswith("+json")
+
+
+def check_expected(headers, size, expected):
+    mime = headers.get("content-type", "").partition(";")[0].strip().lower()
+    kind = expected["mime"]
+    if size != expected["size"] or size <= 0:
+        raise PreserveError("桌面端与 Edge 文件大小不一致", "文件变化")
+    if mime in ("text/html", "application/xhtml+xml") or (is_json(mime) and not is_json(kind)):
+        raise PreserveError("服务器返回了网页或 JSON 提示", "链接失效")
+    if expected.get("etag") and headers.get("etag") != expected["etag"]:
+        raise PreserveError("预检后文件版本变化", "文件变化")
+    if headers.get("content-encoding", "identity").lower() not in ("identity", ""):
+        raise PreserveError("无法比对经过压缩的文件", "文件变化")
+    if mime not in GENERIC and kind not in GENERIC and mime != kind:
+        archives = {"application/zip", "application/x-zip-compressed", "application/x-zip"}
+        if not ({kind, mime} <= archives):
+            raise PreserveError("桌面端与 Edge 文件类型不一致", "文件变化")
+
+
+def check_download(part, dest, headers, expected=None):
+    """Check the actual bytes before the final rename, including resumed downloads."""
+    import zipfile
+
+    ext = dest.suffix.lower()
+    mime = headers.get("content-type", "").partition(";")[0].strip().lower()
+    if expected:
+        check_expected(headers, part.stat().st_size, expected)
+    if ext in BINARY or expected:
+        with part.open("rb") as source:
+            start = source.read(4096)
+        lead = start.removeprefix(b"\xef\xbb\xbf").lstrip().lower()
+        if (ext in BINARY or (expected and not is_json(expected["mime"]) and ext != ".json")) and (
+            lead.startswith((b"<!doctype html", b"<html"))
+            or (lead.startswith((b"{", b"[")) and part.stat().st_size <= 1048576 and _json_document(part))
+        ):
+            raise PreserveError("下载内容为错误提示或网页，未生成成品", "校验失败")
+        if (
+            ext == ".zip"
+            or (
+                expected
+                and expected["mime"]
+                in {"application/zip", "application/x-zip-compressed", "application/x-zip"}
+            )
+            or mime in {"application/zip", "application/x-zip-compressed", "application/x-zip"}
+        ):
+            try:
+                with zipfile.ZipFile(part) as archive:
+                    archive.infolist()
+            except (zipfile.BadZipFile, EOFError, NotImplementedError, ValueError, OverflowError) as exc:
+                raise PreserveError("ZIP 文件目录无效，未生成成品", "校验失败") from exc
+        if expected and ext == ".pdf" and b"%PDF-" not in start[:1024]:
+            raise PreserveError("PDF 文件头无效", "校验失败")
+
+
+def _json_document(path):
+    try:
+        return isinstance(json.loads(path.read_bytes()), (dict, list))
+    except (ValueError, RecursionError):
+        return False

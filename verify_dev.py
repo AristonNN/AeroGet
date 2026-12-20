@@ -1,27 +1,23 @@
-"""Run all offline regression tests with a disposable application profile."""
-
 import os
+import runpy
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
-
-def main():
-    with tempfile.TemporaryDirectory(prefix="aeroget-v07-") as tmp:
-        os.environ.update(APPDATA=tmp, NO_PROXY="localhost,127.0.0.1", QT_QPA_PLATFORM="offscreen")
-        names = [
-            "myidm.test_download",
-            "myidm.test_recovery",
-            "myidm.test_local_api",
-            "myidm.test_proxy",
-            "myidm.test_proxy_ui",
-            "myidm.test_batch",
-            "myidm.test_handoff",
-        ]
-        suite = unittest.defaultTestLoader.loadTestsFromNames(names)
-        result = unittest.TextTestRunner(verbosity=2).run(suite)
-        return int(not result.wasSuccessful())
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+with tempfile.TemporaryDirectory(dir=Path.cwd()) as d:
+    os.environ.update(
+        APPDATA=d,
+        LOCALAPPDATA=d,
+        HOME=d,
+        USERPROFILE=d,
+        QT_QPA_PLATFORM="offscreen",
+        NO_PROXY="127.0.0.1,localhost",
+    )
+    if len(sys.argv) > 1:
+        sys.argv.pop(0)
+        runpy.run_path(sys.argv[0], run_name="__main__")
+    else:
+        tests = unittest.defaultTestLoader.discover("myidm", pattern="test*.py", top_level_dir=".")
+        result = unittest.TextTestRunner(verbosity=2).run(tests)
+        sys.exit(int(not result.wasSuccessful()))

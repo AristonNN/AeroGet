@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-EXPECTED = "1.0.0"
+EXPECTED = "1.0.1"
 ARCH_X64 = 0x8664
 
 
@@ -211,7 +211,7 @@ def execute(exe, *, offscreen=False):
         proc = subprocess.Popen([str(exe)], cwd=cwd, env=env, startupinfo=startup,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
-        profile = Path(env["APPDATA"]) / "myidm-v10-independent"
+        profile = Path(env["APPDATA"]) / "myidm-v101-independent"
         profile_json = profile / "api.json"
 
         def ping_running():
