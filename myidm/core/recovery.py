@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import net
+from .proxy import ConfigurationError
 
 MIB = 1 << 20
 WINDOW = 8 * MIB
@@ -308,6 +309,8 @@ class Policy:
     verify: bool = True
 
     def decide(self, exc, proxy, attempt):
+        if isinstance(exc, ConfigurationError):
+            return "需要处理", None
         if isinstance(exc, PreserveError):
             return exc.status, None
         if isinstance(exc, net.RangeError):

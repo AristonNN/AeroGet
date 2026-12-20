@@ -15,6 +15,7 @@ from typing import Callable, Optional
 from urllib.parse import unquote, urlsplit
 
 from . import net
+from . import proxy as routes
 from . import recovery as rec
 
 MIB = 1024 * 1024
@@ -228,6 +229,7 @@ class Task:
     _fh: Optional[object] = None
     _seed: Optional[net.Conn] = None
     _origin: str = ""
+    _route: routes.Route | None = field(default=None, init=False)
     _request_headers: dict = field(default_factory=dict)
     _response: dict = field(default_factory=dict)
     _lanes: dict[int, Lane] = field(default_factory=dict)
@@ -328,7 +330,8 @@ class Task:
         if self._prepared:
             return
         rec.origin(self.url)
-        conn = net.Conn(self.url, proxy=self.proxy, headers=self.headers)
+        self._route = routes.Route(self.proxy)
+        conn = net.Conn(self.url, proxy=self._route, headers=self.headers)
         try:
             size, ranges, headers = await conn.negotiate()
             rec.check_type(headers, self.dest, self.url)
@@ -531,7 +534,8 @@ class Task:
                 raise
             except (OSError, net.HttpError, asyncio.IncompleteReadError) as exc:
                 conn.discard()
-                if isinstance(exc, net.HttpError):
+                # 代理链路中断时交给现有恢复流程，重新探测并校验文件版本。
+                if self.proxy or isinstance(exc, net.HttpError):
                     raise
                 if isinstance(exc, OSError) and (
                     exc.errno in (13, 28) or getattr(exc, "winerror", None) in (32, 33, 112)
@@ -552,7 +556,7 @@ class Task:
         conn = self._seed
         self._seed = None
         if conn is None:
-            conn = net.Conn(self._origin, proxy=self.proxy, headers=self._request_headers)
+            conn = net.Conn(self._origin, proxy=self._route, headers=self._request_headers)
         speed = 0.0
         try:
             while not self.paused:
@@ -612,6 +616,7 @@ class Task:
         last = 0.0
         try:
             await self._save_state(streaming=True)
+            self._route.check()
             with open(self.part_path, "wb", buffering=0) as fh:
                 async for data in net.read_stream(conn.reader, self._response):
                     if self.paused:
@@ -752,6 +757,28 @@ class Task:
                 self._fh = None
                 self._snap = ()
 
+    async def _transfer(self):
+        operation = self._parallel if self.range_ok else self._run_single
+        if self.proxy != routes.SYSTEM:
+            await operation()
+            return
+        # 即使旧端口仍在传输或阻塞也能响应系统设置变化。
+        transfer = asyncio.create_task(operation())
+        try:
+            while not transfer.done():
+                done, _ = await asyncio.wait([transfer], timeout=1)
+                if not done:
+                    self._route.check()
+            transfer.result()
+        finally:
+            if not transfer.done():
+                transfer.cancel()
+                # 必须等所有 worker 退出并且断点落盘，落盘异常优先报告。
+                try:
+                    await transfer
+                except asyncio.CancelledError:
+                    pass
+
     async def run(self) -> Path:
         try:
             if not self._prepared:
@@ -760,10 +787,8 @@ class Task:
             self._history = [(self._t0, self.done_bytes)]
             if self.paused:
                 raise asyncio.CancelledError
-            if not self.range_ok:
-                await self._run_single()
-            elif self.done_bytes < self.size:
-                await self._parallel()
+            if not self.range_ok or self.done_bytes < self.size:
+                await self._transfer()
             if self.paused:
                 raise asyncio.CancelledError
             if self.done_bytes != self.size or self.part_path.stat().st_size != self.size:

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .core import proxy as routes
 from .core import recovery as rec
 from .core.dl import Task
 
@@ -60,7 +61,7 @@ class RecoveryControls:
         box.addWidget(self._label("恢复时只会重新启动中断的任务。手动暂停的任务保持暂停。", "dim"))
         for key, label in [
             ("network", "网络中断后自动重连"),
-            ("proxy", "代理中断时等待原代理恢复，不切换为直连"),
+            ("proxy", "代理中断时等待恢复并自动重试（始终禁止回退直连）"),
             ("disk", "空间不足或文件占用时定期重新检查"),
             ("backup", "保留上一份有效断点和任务队列"),
             ("verify", "下载后重新读取文件，校验每个数据块"),
@@ -188,6 +189,11 @@ class RecoveryControls:
         message = str(exc) or type(exc).__name__
         if it.proxy:
             message = message.replace(it.proxy, "已配置的代理")
+            if status == "等待代理" and not isinstance(exc, routes.Unavailable):
+                reason = "传输超时" if isinstance(exc, TimeoutError) else "连接中断"
+                message = (
+                    f"{routes.MODES[routes.mode_of(it.proxy)]} · {reason}，请检查代理或节点（{message}）"
+                )
         text = f"{status} · {message}"
         if it.retry_at:
             text += f" · 第 {it.attempt} 次重试，等待 {delay} 秒"

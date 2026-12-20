@@ -119,7 +119,9 @@ def style(c):
     QLabel#smallblue {color: @accent; font-size:12px; font-weight:600;}
     QLabel#strong {font-size:15px; font-weight:600;}
     QLabel#version {font-family:'Segoe UI'; font-size:11px; color:@accent; background:@select; border-radius:5px; padding:2px 5px;}
-    QLineEdit,QSpinBox {background:@field; border:1px solid @border; border-radius:8px;padding:6px 10px;min-height:20px;selection-background-color:@blue; selection-color:white;}
+    QComboBox,QLineEdit,QSpinBox {background:@field; border:1px solid @border; border-radius:8px;padding:6px 10px;min-height:20px;selection-background-color:@blue; selection-color:white;}
+    QComboBox:hover, QComboBox:focus {border-color:@accent;}
+    QComboBox QAbstractItemView {background:@panel;color:@text;selection-background-color:@select;selection-color:@accent;}
     QLineEdit#url {background: @panel; border-radius:10px; font-size:14px; padding-left:12px;}
     QLineEdit:focus, QSpinBox:focus, QLineEdit#url:focus {border-color:@accent;}
     QPushButton {background:transparent;border:1px solid transparent;border-radius:8px;padding:6px 9px;color:@text;min-height:18px;}

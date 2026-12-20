@@ -12,14 +12,13 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
-
-API_VERSION = "0.5.0"
+API_VERSION = "0.6.0-dev"
 MAX_BODY = 16 * 1024
 
 
 def api_config_path() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home())
-    return Path(base) / "myidm" / "api.json"
+    return Path(base) / "myidm-v06-dev" / "api.json"
 
 
 def load_or_create_api_config() -> dict:
@@ -40,12 +39,12 @@ def load_or_create_api_config() -> dict:
         data["token"] = secrets.token_urlsafe(32)
         changed = True
     try:
-        port = int(data.get("port", 8998))
+        port = int(data.get("port", 0))
     except Exception:  # noqa: BLE001
-        port = 8998
+        port = 0
         changed = True
-    if not (1 <= port <= 65535):
-        port = 8998
+    if not (0 <= port <= 65535):
+        port = 0
         changed = True
     data["port"] = port
 
@@ -161,12 +160,16 @@ class _Handler(BaseHTTPRequestHandler):
         if path != "/ping":
             self._send_json(404, {"ok": False, "error": "not found"}, origin)
             return
-        self._send_json(200, {
-            "ok": True,
-            "name": "AeroGet",
-            "version": API_VERSION,
-            "port": self.api.port,
-        }, origin)
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "name": "AeroGet",
+                "version": API_VERSION,
+                "port": self.api.port,
+            },
+            origin,
+        )
 
     def do_POST(self) -> None:  # noqa: N802
         ok, origin = self._check_origin()
@@ -244,7 +247,9 @@ class LocalApiServer:
         if self.httpd is not None:
             return int(self.port or 0)
         last_error: Optional[BaseException] = None
-        ports = [0] if self.preferred_port == 0 else list(range(self.preferred_port, self.preferred_port + 11))
+        ports = (
+            [0] if self.preferred_port == 0 else list(range(self.preferred_port, self.preferred_port + 11))
+        )
         for p in ports:
             try:
                 httpd = _Server(("127.0.0.1", p), _Handler)
@@ -261,7 +266,9 @@ class LocalApiServer:
             )
             self.thread.start()
             return self.port
-        raise OSError(f"无法绑定 127.0.0.1:{self.preferred_port}–{self.preferred_port + 10}: {last_error}") from last_error
+        raise OSError(
+            f"无法绑定 127.0.0.1:{self.preferred_port}–{self.preferred_port + 10}: {last_error}"
+        ) from last_error
 
     def stop(self) -> None:
         httpd = self.httpd

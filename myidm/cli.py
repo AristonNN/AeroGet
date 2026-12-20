@@ -37,7 +37,7 @@ async def run(args: argparse.Namespace) -> int:
         last[0] = now
         pct = done * 100 / total if total else 0
         sys.stdout.write(
-            f"\r{pct:5.1f}%  {done/1048576:8.1f} / {total/1048576:.1f} MB  {speed/1048576:6.2f} MB/s"
+            f"\r{pct:5.1f}%  {done / 1048576:8.1f} / {total / 1048576:.1f} MB  {speed / 1048576:6.2f} MB/s"
         )
         sys.stdout.flush()
 
@@ -58,17 +58,19 @@ async def run(args: argparse.Namespace) -> int:
     path = await task.run()
     dt = time.monotonic() - t0
     size = path.stat().st_size
-    print(f"\n完成：{path}  {size/1048576:.1f}MB  {dt:.1f}s  {size/1048576/dt:.2f} MB/s")
+    print(f"\n完成：{path}  {size / 1048576:.1f}MB  {dt:.1f}s  {size / 1048576 / dt:.2f} MB/s")
     return 0
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="AeroGet", description="AeroGet 多线程分段下载器 v0.5.0")
+    ap = argparse.ArgumentParser(prog="AeroGet", description="AeroGet 多线程分段下载器 v0.6.0-dev")
     ap.add_argument("url")
     ap.add_argument("-o", "--output", help="保存为指定文件")
     ap.add_argument("-d", "--dir", help="保存目录")
     ap.add_argument("-c", "--conns", type=int, default=32, help="连接上限（默认 32，动态调整）")
-    ap.add_argument("-p", "--proxy", default=None, help="socks5://127.0.0.1:7890")
+    ap.add_argument(
+        "-p", "--proxy", default=None, help="system、http://主机:端口 或 socks5://主机:端口，省略时直连"
+    )
     ap.add_argument("--header", action="append", help="请求头，格式 'Key: Value'，可重复")
     ap.add_argument("--limit", type=int, default=0, help="限速 KB/s（0=不限）")
     ap.add_argument("--checksum", default="", help="完成后校验 SHA256/MD5")

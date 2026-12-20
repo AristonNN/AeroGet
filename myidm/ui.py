@@ -1,4 +1,4 @@
-"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v0.5.0）。"""
+"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v0.6.0-dev）。"""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -56,6 +57,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .core import proxy as routes
 from .core import recovery
 from .core.dl import RateLimiter, Task, safe_filename
 from .core.local_api import LocalApiServer, api_config_path, load_or_create_api_config
@@ -168,7 +170,7 @@ class Runner(QThread):
 class MainWindow(RecoveryControls, QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AeroGet · 下载管理器 v0.5.0")
+        self.setWindowTitle("AeroGet · 下载管理器 v0.6.0-dev")
         self.setWindowIcon(QIcon(str(_ICON_PATH)))
         screen = self.screen().availableGeometry()
         self.setMinimumSize(920, 540)
@@ -202,7 +204,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.api_token: str = str(self.api_config["token"])
         self.api_server: Optional[LocalApiServer] = LocalApiServer(
             token=self.api_token,
-            port=int(self.api_config.get("port", 8998)),
+            port=int(self.api_config.get("port", 0)),
             on_add=self._external_add,
             logger=lambda msg: self.bridge.log.emit(msg),
         )
@@ -331,7 +333,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         left.addSpacing(10)
         foot = QHBoxLayout()
         foot.setContentsMargins(11, 0, 10, 0)
-        foot.addWidget(self._label("v0.5.0", "version"))
+        foot.addWidget(self._label("v0.6.0-dev", "version"))
         foot.addStretch()
         self.btn_theme = self._btn("", "sun", self.toggle_theme, tip="切换主题")
         foot.addWidget(self.btn_theme)
@@ -443,7 +445,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.btn_remove = self._btn("移除", "trash", self.confirm_remove, "danger", "从列表移除所选任务")
         self.btn_open_task = self._btn("定位文件", "folder", self.do_open_selected_dir)
         self.btn_more = self._btn(
-            "恢复操作", "link", self.more_actions, tip="更新地址、检查文件一致性或更改保存位置"
+            "恢复操作", "link", self.more_actions, tip="更新地址、核实文件、更改代理或保存位置"
         )
         self.btn_detail = self._btn("详情", "info", self.show_selected)
         for b in (self.btn_start, self.btn_pause):
@@ -531,7 +533,7 @@ class MainWindow(RecoveryControls, QMainWindow):
     def _make_options(self):
         self.options = QDialog(self)
         self.options.setWindowTitle("下载设置")
-        self.options.resize(640, 480)
+        self.options.resize(660, 530)
         box = QVBoxLayout(self.options)
         box.setSpacing(15)
         box.setContentsMargins(24, 22, 24, 22)
@@ -542,13 +544,31 @@ class MainWindow(RecoveryControls, QMainWindow):
         box.addLayout(form)
         self.e_dir = QLineEdit()
         self.e_proxy = QLineEdit()
-        self.e_proxy.setPlaceholderText("SOCKS5 地址，留空时直连")
+        self.e_proxy.setPlaceholderText("主机:端口，例如 127.0.0.1:7890")
+        self.proxy_mode = QComboBox()
+        for key, label in routes.MODES.items():
+            self.proxy_mode.addItem(label, key)
+        index = self.proxy_mode.findData(self.prefs.value("network/mode", "direct"))
+        self.proxy_mode.setCurrentIndex(index if index >= 0 else self.proxy_mode.findData(routes.SYSTEM))
+        self.e_proxy.setText(self.prefs.value("network/address", ""))
+        self.route_note = self._label("", "dim")
+        self.route_note.setTextFormat(Qt.PlainText)
+        self.route_note.setWordWrap(True)
+        self.proxy_mode.currentIndexChanged.connect(self._mode_changed)
+        self.e_proxy.textChanged.connect(self._mode_changed)
+        self._mode_changed()
+        self.network_timer = QTimer(self)
+        self._waiting_settings = None
+        self.network_timer.timeout.connect(self._network_tick)
+        self.network_timer.start(1000)
         pick = self._btn("浏览", "folder", self.do_pick_dir, "secondary")
         form.addWidget(QLabel("保存到"), 0, 0)
         form.addWidget(self.e_dir, 0, 1, 1, 3)
         form.addWidget(pick, 0, 4)
-        form.addWidget(QLabel("代理"), 1, 0)
-        form.addWidget(self.e_proxy, 1, 1, 1, 4)
+        form.addWidget(QLabel("新任务网络"), 1, 0)
+        form.addWidget(self.proxy_mode, 1, 1)
+        form.addWidget(self.e_proxy, 1, 2, 1, 3)
+        form.addWidget(self.route_note, 2, 1, 1, 4)
         self.sp_conns = QSpinBox()
         self.sp_tasks = QSpinBox()
         self.sp_limit = QSpinBox()
@@ -567,7 +587,7 @@ class MainWindow(RecoveryControls, QMainWindow):
             if minimum == 0:
                 w.setSpecialValueText("不限速")
                 w.setSuffix(" KB/s")
-            r, col = 2 + index // 2, (index % 2) * 2
+            r, col = 3 + index // 2, (index % 2) * 2
             form.addWidget(QLabel(label), r, col)
             w.setButtonSymbols(QSpinBox.NoButtons)
             w.setAlignment(Qt.AlignCenter)
@@ -586,7 +606,7 @@ class MainWindow(RecoveryControls, QMainWindow):
             form.addLayout(controls, r, col + 1, 1, 2 if col else 1)
         self.sp_limit.valueChanged.connect(self._on_limit_changed)
         self.cb_cat = QCheckBox("按文件类型自动分类")
-        form.addWidget(self.cb_cat, 4, 1, 1, 4)
+        form.addWidget(self.cb_cat, 5, 1, 1, 4)
         box.addWidget(self._label("新任务的请求头与校验", "strong"))
         extra = QGridLayout()
         self.e_cookie, self.e_referer, self.e_ua, self.e_headers, self.e_checksum = (
@@ -606,13 +626,13 @@ class MainWindow(RecoveryControls, QMainWindow):
             edit.setPlaceholderText(tip)
             extra.addWidget(edit, i // 2, i % 2, 1, 2 if i == 4 else 1)
         box.addLayout(extra)
-        note = self._label("新任务沿用当前设置。请求头会随任务保存在本机队列中。", "muted")
+        note = self._label("自动记住网络模式。请求头和代理账号密码随任务明文保存在本机队列中。", "muted")
         note.setWordWrap(True)
         box.addWidget(note)
         row = QHBoxLayout()
         restore = self._btn("稳定性与恢复", "retry", self.show_recovery, "secondary")
         row.addWidget(restore)
-        row.addWidget(self._label("常规设置对本次运行生效", "muted"))
+        row.addWidget(self._label("其他设置对本次运行生效", "muted"))
         row.addStretch()
         done = QPushButton("完成")
         done.setObjectName("primary")
@@ -620,7 +640,70 @@ class MainWindow(RecoveryControls, QMainWindow):
         row.addWidget(done)
         box.addLayout(row)
 
+    def selected_proxy(self):
+        return routes.selection(self.proxy_mode.currentData(), self.e_proxy.text())
+
+    def _mode_changed(self):
+        mode = self.proxy_mode.currentData()
+        manual = mode in ("http", "socks5")
+        self.e_proxy.setVisible(manual)
+        address = self.e_proxy.text().strip()
+        self.prefs.setValue("network/mode", mode)
+        self.e_proxy.setEchoMode(QLineEdit.PasswordEchoOnEdit if "@" in address else QLineEdit.Normal)
+        try:
+            valid = routes.parse(address).auth is None
+        except routes.ConfigurationError:
+            valid = False
+        self.prefs.setValue("network/address", address if valid else "")
+        self._network_preview()
+        if hasattr(self, "bottom_note"):
+            self.update_path()
+
+    def _network_tick(self):
+        self._network_preview()
+        waiting = [
+            it for it in self.items if it.proxy == routes.SYSTEM and it.status == "等待代理" and it.retry_at
+        ]
+        if not waiting:
+            self._waiting_settings = None
+            return
+        try:
+            current = routes.windows_settings()
+        except routes.Unavailable:
+            current = False
+        previous, self._waiting_settings = self._waiting_settings, current
+        # 仅唤醒等待系统代理的任务，保留手动暂停和其他任务各自的退避时间。
+        if current and previous is not None and current != previous:
+            for it in waiting:
+                it.retry_at = time.time()
+            self.recover_due()
+
+    def _network_preview(self):
+        if not self.options.isVisible() and hasattr(self, "bottom_note"):
+            return
+        try:
+            value = self.selected_proxy()
+            if value is None:
+                text = "直接连接下载站点。更改此设置不影响已有任务。"
+            elif value == routes.SYSTEM:
+                try:
+                    settings = routes.windows_settings()
+                    text = (
+                        "Windows  ·  " + settings.servers
+                        if "@" not in settings.servers
+                        else "Windows  ·  已配置代理"
+                    )
+                except routes.Unavailable as e:
+                    text = str(e)
+                text += "\n跟随系统端口变化。代理不可用时保留进度，禁止直连。"
+            else:
+                text = routes.describe(value, "") + "  ·  仅使用此代理，失败时禁止直连。"
+        except routes.ConfigurationError as e:
+            text = str(e)
+        self.route_note.setText(text)
+
     def show_options(self):
+        QTimer.singleShot(0, self._network_preview)
         self.options.exec()
         self.update_path()
         if any(t.atask is not None for t in self.items):
@@ -636,7 +719,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.btn_open.setText("  " + elided)
         self.btn_open.setToolTip("打开保存目录\n" + path)
         self.bottom_note.setText(
-            f"自适应 · 每任务最多 {self.sp_conns.value()} 路    /    同时 {self.sp_tasks.value()} 个任务"
+            f"新任务 · {self.proxy_mode.currentText()}    /    最多 {self.sp_conns.value()} 路    /    同时 {self.sp_tasks.value()} 个任务"
         )
 
     def eventFilter(self, obj, event):
@@ -732,7 +815,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         )
         self.btn_more.setEnabled(bool(self._one_stopped()))
         self.btn_more.setToolTip(
-            "更新地址、检查文件一致性或更改保存位置"
+            "更新地址、核实文件、更改代理或保存位置"
             if self.btn_more.isEnabled()
             else "请选择一项已停止的未完成任务"
         )
@@ -803,11 +886,41 @@ class MainWindow(RecoveryControls, QMainWindow):
         menu.exec(self.table.viewport().mapToGlobal(point))
         menu.deleteLater()
 
+    def replace_proxy(self):
+        it = self._one_stopped()
+        if not it:
+            return
+        try:
+            value = self.selected_proxy()
+            if value is None:
+                raise routes.ConfigurationError(
+                    "请先在下载设置选择系统或手动代理。此操作不会将任务改为直连。"
+                )
+        except routes.ConfigurationError as e:
+            QMessageBox.warning(self, "代理未更改", str(e))
+            return
+        question = (
+            f"将所选任务改用 {routes.describe(value, it.url)}？\n任务会暂停，点击继续时重新核实断点。"
+        )
+        if (
+            QMessageBox.question(self, "更改任务代理", question) != QMessageBox.Yes
+            or self._one_stopped() is not it
+        ):
+            return
+        old = it.proxy, it.status, it.error, it.task, it.attempt, it.retry_at
+        it.proxy, it.status, it.error, it.task, it.attempt, it.retry_at = value, "已暂停", "", None, 0, 0
+        if not self._save_queue():
+            it.proxy, it.status, it.error, it.task, it.attempt, it.retry_at = old
+            QMessageBox.warning(self, "代理未更改", "队列写入失败")
+        self._refresh_row(self.items.index(it))
+        self.summary()
+
     def add_recovery_actions(self, menu):
         for label, func in (
             ("更新下载地址", self.change_link),
             ("检查文件一致性", self.check_item),
             ("更改保存位置", self.change_folder),
+            ("应用下载设置中的代理…", self.replace_proxy),
         ):
             action = menu.addAction(label)
             action.setEnabled(bool(self._one_stopped()))
@@ -825,8 +938,7 @@ class MainWindow(RecoveryControls, QMainWindow):
 
     # ---------- queue persistence ----------
     def _queue_file(self) -> Path:
-        base = os.environ.get("APPDATA") or str(Path.home())
-        return Path(base) / "myidm" / "queue.json"
+        return api_config_path().with_name("queue.json")
 
     def _load_queue(self) -> None:
         p = self._queue_file()
@@ -857,7 +969,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                     url=rec["url"],
                     dest=Path(rec["dest"]),
                     conns=int(rec.get("conns", 32)),
-                    proxy=rec.get("proxy") or None,
+                    proxy=routes.from_record(rec),
                     headers=dict(rec.get("headers") or {}),
                     checksum=rec.get("checksum", ""),
                     limit_kb=int(rec.get("limit_kb", 0)),
@@ -918,6 +1030,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                         "dest": str(it.dest),
                         "conns": it.conns,
                         "proxy": it.proxy,
+                        "proxy_mode": routes.mode_of(it.proxy),
                         "headers": it.headers,
                         "checksum": it.checksum,
                         "limit_kb": it.limit_kb,
@@ -1018,7 +1131,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 )
                 cell.setToolTip(fmt_bytes(it.done) + " / " + (fmt_bytes(it.total) if it.total else "未知"))
             elif c == 5:
-                cell.setToolTip(it.error or it.status)
+                cell.setToolTip(routes.MODES[routes.mode_of(it.proxy)] + "\n" + (it.error or it.status))
         self.filter_row(row)
 
     # ---------- actions ----------
@@ -1095,7 +1208,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 url=url,
                 dest=dest,
                 conns=self.sp_conns.value(),
-                proxy=self.e_proxy.text().strip() or None,
+                proxy=self.selected_proxy(),
                 headers=headers,
                 checksum=self.e_checksum.text().strip(),
                 limit_kb=self.sp_task_limit.value(),
@@ -1108,6 +1221,8 @@ class MainWindow(RecoveryControls, QMainWindow):
             self._save_queue()
             self._schedule()
             fut.set_result({"ok": True, "id": len(self.items), "status": "queued"})
+        except routes.ConfigurationError as exc:
+            fut.set_result({"ok": False, "error": str(exc), "status_code": 400})
         except Exception as exc:  # noqa: BLE001
             fut.set_result({"ok": False, "error": f"{type(exc).__name__}: {exc}", "status_code": 500})
 
@@ -1165,6 +1280,11 @@ class MainWindow(RecoveryControls, QMainWindow):
         if not valid:
             QMessageBox.warning(self, "提示", "请填写 http/https 链接")
             return
+        try:
+            proxy = self.selected_proxy()
+        except routes.ConfigurationError as exc:
+            QMessageBox.warning(self, "请检查下载设置", str(exc))
+            return
         name = safe_filename(unquote(urlsplit(url).path.rsplit("/", 1)[-1]) or "download.bin")
         base = Path(self.e_dir.text().strip() or str(self.download_dir))
         if self.cb_cat.isChecked():
@@ -1174,7 +1294,7 @@ class MainWindow(RecoveryControls, QMainWindow):
             url=url,
             dest=dest,
             conns=self.sp_conns.value(),
-            proxy=self.e_proxy.text().strip() or None,
+            proxy=proxy,
             headers=self._parse_headers(),
             checksum=self.e_checksum.text().strip(),
             limit_kb=self.sp_task_limit.value(),
@@ -1470,7 +1590,8 @@ class MainWindow(RecoveryControls, QMainWindow):
                 f"    {fmt_speed(it.speed)}    活动连接 {active} / {it.conns}"
             )
             message.setText(
-                it.error or f"网络  {'SOCKS5' if it.proxy else '直连'}     校验  {it.checksum or '未设置'}"
+                f"网络  {routes.describe(it.proxy, it.url)}     校验  {it.checksum or '未设置'}"
+                + ("\n" + it.error if it.error else "")
             )
             header.setText(
                 "当前分段"
@@ -1495,6 +1616,7 @@ class MainWindow(RecoveryControls, QMainWindow):
     def closeEvent(self, event):
         self._timer.stop()
         self._pulse.stop()
+        self.network_timer.stop()
         self._closing = True
         # Pause downloads before the HTTP listener's blocking shutdown.
         for it in self.items:

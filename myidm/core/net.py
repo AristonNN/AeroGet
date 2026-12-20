@@ -1,4 +1,4 @@
-"""最小 HTTP/1.1 客户端：Range 请求、keep-alive 长连接、重定向、SOCKS5 代理。
+"""最小 HTTP/1.1 客户端：Range 请求、keep-alive 长连接、重定向、HTTP / SOCKS5 代理。
 
 只依赖标准库。为多线程分段下载设计：每个 worker 复用一个长连接，
 避免每 256KB 就握手一次（那才是真正的性能杀手）。
@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
 import ssl
 import time
 from functools import lru_cache
-from typing import Optional
 from urllib.parse import quote, urljoin, urlsplit
+
+from . import proxy as routes
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -42,25 +44,20 @@ class Response:
         return self.headers.get(name.lower(), "")
 
 
-def parse_proxy(proxy: Optional[str]) -> Optional[tuple[str, int, Optional[tuple[str, str]]]]:
-    if not proxy:
-        return None
-    parts = urlsplit(proxy if "://" in proxy else f"socks5://{proxy}")
-    if parts.scheme.lower() not in ("socks5", "socks5h"):
-        raise ValueError(f"只支持 socks5 代理，收到：{proxy}")
-    auth = None
-    if parts.username:
-        auth = (parts.username, parts.password or "")
-    return parts.hostname or "127.0.0.1", parts.port or 1080, auth
-
-
 def _merge_headers(defaults: dict[str, str], extra: dict[str, str]) -> dict[str, str]:
     """合并请求头：用户头可覆盖默认头，但 Range/Connection/Host 由客户端控制。"""
     out = dict(defaults)
     lower = {k.lower(): k for k in out}
     for k, v in (extra or {}).items():
         lk = k.lower()
-        if lk in ("range", "connection", "host", "accept-encoding"):
+        if lk in (
+            "range",
+            "connection",
+            "host",
+            "accept-encoding",
+            "proxy-authorization",
+            "proxy-connection",
+        ):
             continue
         if lk in lower:
             out.pop(lower[lk], None)
@@ -70,11 +67,11 @@ def _merge_headers(defaults: dict[str, str], extra: dict[str, str]) -> dict[str,
 
 
 async def _socks5_connect(
-    proxy: tuple[str, int, Optional[tuple[str, str]]],
+    proxy: routes.Endpoint,
     host: str,
     port: int,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    p_host, p_port, auth = proxy
+    p_host, p_port, auth = proxy.host, proxy.port, proxy.auth
     reader, writer = await asyncio.open_connection(p_host, p_port, limit=256 * 1024)
 
     try:
@@ -86,14 +83,16 @@ async def _socks5_connect(
             raise ConnectionError("SOCKS5 版本错误")
         if method == 0x02:
             if not auth:
-                raise PermissionError("代理要求认证但未提供账号")
+                raise routes.ConfigurationError("代理要求认证但未提供账号")
             user = auth[0].encode()
             pwd = auth[1].encode()
             writer.write(b"\x01" + bytes([len(user)]) + user + bytes([len(pwd)]) + pwd)
             await writer.drain()
             _, status = await reader.readexactly(2)
             if status != 0:
-                raise PermissionError("SOCKS5 认证失败")
+                raise routes.ConfigurationError("SOCKS5 认证失败")
+        elif method == 255:
+            raise routes.ConfigurationError("SOCKS5 拒绝认证，请检查代理账号和密码")
         elif method != 0x00:
             raise ConnectionError(f"SOCKS5 不支持的认证方式：{method}")
 
@@ -127,7 +126,49 @@ def _tls_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
-async def _connect(url: str, proxy: Optional[str]) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+def _add_auth(headers, endpoint):
+    if endpoint.auth:
+        token = base64.b64encode(":".join(endpoint.auth).encode()).decode("ascii")
+        headers["Proxy-Authorization"] = "Basic " + token
+
+
+def _check_proxy_status(status, tunnel=False):
+    if status == 407:
+        raise routes.ConfigurationError("HTTP 代理认证失败 (407)，请检查代理账号和密码")
+    if tunnel and status != 200:
+        error = (
+            routes.ConfigurationError
+            if 400 <= status < 500 and status not in (408, 429)
+            else routes.Unavailable
+        )
+        raise error(f"HTTP 代理无法建立 HTTPS 隧道 (CONNECT {status})")
+
+
+async def _http_connect(endpoint, host, port, tls):
+    reader, writer = await asyncio.open_connection(endpoint.host, endpoint.port, limit=256 * 1024)
+    if tls:
+        try:
+            target = (f"[{host}]" if ":" in host else host.encode("idna").decode("ascii")) + f":{port}"
+            headers = {"Host": target}
+            _add_auth(headers, endpoint)
+            request = (
+                f"CONNECT {target} HTTP/1.1\r\n"
+                + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+                + "\r\n"
+            )
+            writer.write(request.encode("ascii"))
+            await writer.drain()
+            status, _ = await _read_headers(reader)
+            _check_proxy_status(status, True)
+        except BaseException:
+            writer.close()
+            raise
+    return reader, writer
+
+
+async def _connect(
+    url: str, proxy: routes.Endpoint | None
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     parts = urlsplit(url)
     host = parts.hostname or ""
     if not host:
@@ -137,9 +178,16 @@ async def _connect(url: str, proxy: Optional[str]) -> tuple[asyncio.StreamReader
     tls = parts.scheme.lower() == "https"
     port = parts.port or (443 if tls else 80)
 
-    p = parse_proxy(proxy)
-    if p:
-        reader, writer = await _socks5_connect(p, host, port)
+    if proxy:
+        try:
+            if proxy.kind == "http":
+                reader, writer = await _http_connect(proxy, host, port, tls)
+            else:
+                reader, writer = await _socks5_connect(proxy, host, port)
+        except routes.Unavailable:
+            raise
+        except (OSError, asyncio.IncompleteReadError) as exc:
+            raise routes.Unavailable(f"{proxy.label} 连接或握手失败，请检查代理进程、端口和节点") from exc
     else:
         reader, writer = await asyncio.open_connection(host, port, limit=256 * 1024)
 
@@ -172,7 +220,7 @@ async def _read_headers(reader: asyncio.StreamReader) -> tuple[int, dict[str, st
         _, code, *_ = status_line.split(" ", 2)
         status = int(code)
     except ValueError as e:
-        raise ConnectionError(f"非法状态行：{status_line!r}") from e
+        raise ConnectionError("服务器或代理返回了无效的 HTTP 状态行") from e
     headers: dict[str, str] = {}
     while True:
         line = (await reader.readline()).decode("latin-1").strip()
@@ -270,7 +318,7 @@ class Conn:
 
     def __init__(self, url, *, proxy=None, headers=None):
         self.url = url
-        self.proxy = proxy
+        self.route = proxy if isinstance(proxy, routes.Route) else routes.Route(proxy)
         self.headers = dict(headers or {})
         self.reader = None
         self.writer = None
@@ -286,11 +334,18 @@ class Conn:
 
     async def request(self, bounds=None):
         for _ in range(MAX_REDIRECTS):
+            endpoint = self.route.endpoint(self.url)
             if self.reader and self.reader.at_eof():
                 self.discard()
             if self.writer is None:
-                async with asyncio.timeout(15):
-                    self.reader, self.writer = await _connect(self.url, self.proxy)
+                try:
+                    async with asyncio.timeout(15):
+                        self.reader, self.writer = await _connect(self.url, endpoint)
+                        self.route.check()
+                except TimeoutError as exc:
+                    if endpoint:
+                        raise routes.Unavailable(f"{endpoint.label} 连接或握手超时") from exc
+                    raise
             hdrs = {
                 "User-Agent": UA,
                 "Accept": "*/*",
@@ -301,15 +356,18 @@ class Conn:
             if bounds is not None:
                 hdrs["Range"] = f"bytes={bounds[0]}-{bounds[1]}"
             hdrs = _merge_headers(hdrs, self.headers)
-            head = (
-                f"GET {self._target} HTTP/1.1\r\n"
-                + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items())
-                + "\r\n"
-            )
+            target = self._target
+            forward = endpoint and endpoint.kind == "http" and urlsplit(self.url).scheme == "http"
+            if forward:
+                target = f"http://{self._host}{target}"
+                _add_auth(hdrs, endpoint)
+            head = f"GET {target} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items()) + "\r\n"
             async with asyncio.timeout(READ_TIMEOUT):
                 self.writer.write(head.encode("latin-1"))
                 await self.writer.drain()
                 status, headers = await _read_headers(self.reader)
+            if forward:
+                _check_proxy_status(status)
             if status not in (301, 302, 303, 307, 308):
                 return status, headers
             self.discard()
