@@ -386,7 +386,8 @@ def copy_partial(source: Path, dest: Path):
         raise
 
 
-BINARY = frozenset(
+from .file_types import expanded_extensions
+BINARY = frozenset("."+ext for ext in expanded_extensions()) | frozenset(
     ".zip .7z .rar .iso .exe .msi .pdf .mp4 .webm .bin .gz .tar .xz .docx .pptx .xlsx .apk .dmg .img .mp3 .mov .avi .mkv".split()
 )
 GENERIC = {
@@ -459,3 +460,4 @@ def _json_document(path):
         return isinstance(json.loads(path.read_bytes()), (dict, list))
     except (ValueError, RecursionError):
         return False
+

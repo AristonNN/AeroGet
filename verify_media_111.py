@@ -33,6 +33,25 @@ class Files(SimpleHTTPRequestHandler):
         if self.server.relay:
             assert self.path.startswith(self.server.origin + "/"), self.path
             self.path = self.path[len(self.server.origin) :]
+        path = self.path.partition("?")[0]
+        if path in ("/opaque", "/stream", "/piece", "/denied"):
+            if path == "/denied":
+                self.send_error(403)
+                return
+            if path == "/stream":
+                raw = b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:3,\npiece?design=bright&expires=1800000000&signature=test-value\n#EXT-X-ENDLIST\n"
+                mime = "application/vnd.apple.mpegurl"
+            else:
+                raw = (
+                    Path(self.directory) / ("movie180.mp4" if path == "/opaque" else "clip90.ts")
+                ).read_bytes()
+                mime = "video/mp4" if path == "/opaque" else "video/mp2t"
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         super().do_GET()
 
 
@@ -98,6 +117,18 @@ def fixture(root, exe):
         "1",
         "fragmented.mpd",
     )
+    (root / "two.html").write_text(
+        '<video width="420" muted autoplay loop src="/opaque?v=4"></video><br><video width="390" muted autoplay loop src="/movie90.mp4"></video>',
+        "ascii",
+    )
+    (root / "only-blob.html").write_text(
+        """<video width="480" muted autoplay loop></video>
+<script>fetch('/movie90.mp4').then(r=>r.blob()).then(b=>{document.querySelector('video').src=URL.createObjectURL(b);});</script>""",
+        "ascii",
+    )
+    (root/"extra.m4v").write_bytes((root/"movie90.mp4").read_bytes())
+    (root/"extra.html").write_text('<video width="520" src="/extra.m4v" muted autoplay loop></video>',"ascii")
+    (root / "resources.html").write_text('<script>fetch("/stream?v=7");fetch("/denied");</script>', "ascii")
     (root / "index.html").write_text(
         '<iframe style="width:680px;height:440px" src="/frame.html"></iframe><script>fetch("/main.mpd?v=1");fetch("/main.m3u8?v=2");fetch("/ignore.mp4?token=secret")</script>',
         "ascii",
@@ -138,17 +169,33 @@ async def integration(root, web, source, exe, remuxer, origin):
         inspect(exe, target, h)
         print("PASS", name, h, "H.264 + AAC", flush=True)
     assert "/clip90.ts?v=5" in origin.hits and "/clip180.ts?v=5" not in origin.hits
-    broken=(web/"main.mpd").read_text("utf8").replace("PT3S","PT10S")
-    (web/"short.mpd").write_text(broken,"utf8")
+    broken = (web / "main.mpd").read_text("utf8").replace("PT3S", "PT10S")
+    (web / "short.mpd").write_text(broken, "utf8")
     from myidm.core.hls_remux import RemuxError
+
     try:
-        await download_dash(source+"/short.mpd",root/"short.mp4",local_remux=remuxer)
+        await download_dash(source + "/short.mpd", root / "short.mp4", local_remux=remuxer)
     except RemuxError:
         pass
     else:
         raise AssertionError("accepted short movie")
-    assert not (root/"short.mp4").exists() and not list(root.glob(".aeroget-*"))
-    print("PASS short movie rejected and temporary files cleaned",flush=True)
+    assert not (root / "short.mp4").exists() and not list(root.glob(".aeroget-*"))
+    print("PASS short movie rejected and temporary files cleaned", flush=True)
+    path = await download_hls(source + "/stream?expires=1800000000", root / "stream.mp4", local_remux=remuxer)
+    inspect(exe, path, 90)
+    assert "/piece?design=bright&expires=1800000000&signature=test-value" in origin.hits
+    print("PASS exact media parameters, extensionless MPEG-TS", flush=True)
+    from myidm.core.net import HttpError
+    from myidm.media_ui import safe_error
+
+    try:
+        await download_hls(source + "/denied", root / "denied.mp4", local_remux=remuxer)
+    except HttpError as exc:
+        assert "403" in safe_error(exc)
+    else:
+        raise AssertionError("403 must fail")
+    assert not (root / "denied.mp4").exists()
+    print("PASS actual server 403 respected", flush=True)
     before = len(origin.hits)
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(Files, directory=str(web))) as proxyserver:
         proxyserver.hits = []
@@ -193,9 +240,9 @@ async def integration(root, web, source, exe, remuxer, origin):
             raise AssertionError
     requests = []
     service = LocalApiServer(
-        "test", 0, lambda _: None, on_video=lambda u, r: requests.append(u) or (202, dict(accepted=True))
+        "test", 0, lambda _: None, on_video=lambda u, r, k: requests.append(u) or (202, dict(accepted=True))
     )
-    data = dict(url=source + "/main.mpd?q=720", authorized=True, request_id="a" * 32)
+    data = dict(url=source + "/main.mpd?q=720", kind="mpd", request_id="a" * 32)
     assert service.accept_video(data)[0] == 202 and service.accept_video(data)[1]["duplicate"]
     assert service.accept_video({**data, "url": source + "/main.mpd?token=secret"})[0] == 400
     assert service.accept_video({**data, "headers": {}})[0] == 400 and len(requests) == 1
@@ -255,6 +302,12 @@ def edge(root, web, source, exe, digest):
                 opts = ctx.pages[0]
                 opts.set_default_timeout(5000)
                 opts.goto(prefix + "/options.html")
+                assert not opts.is_checked("#autoEnabled")
+                opts.fill("#autoTypes", "zip")
+                opts.click("#restoreTypes")
+                assert "119" in opts.inner_text("#typeCount")
+                assert opts.input_value("#autoMin") == "0"
+                print("PASS 119 file rules, optional capture off", flush=True)
                 opts.fill("#port", str(port))
                 opts.fill("#token", token)
                 opts.click("#save")
@@ -268,6 +321,16 @@ def edge(root, web, source, exe, digest):
                 trigger = frame.locator('aside[aria-label="AeroGet 播放器下载"]')
                 trigger.wait_for(state="visible")
                 assert not list(dest.iterdir())
+
+                def check_position(el, trigger):
+                    r = el.bounding_box()
+                    b = trigger.bounding_box()
+                    assert (
+                        abs((r["x"] + r["width"]) - (b["x"] + b["width"]) - 8) < 3
+                        and abs(b["y"] - r["y"] - 8) < 3
+                    ), (r, b)
+
+                check_position(frame.locator("video"), trigger)
                 trigger.click()
 
                 def await_result(name):
@@ -287,7 +350,7 @@ def edge(root, web, source, exe, digest):
                 popup.goto(prefix + "/popup.html")
                 page.bring_to_front()
                 popup.evaluate('document.getElementById("rescan").click()')
-                popup.wait_for_function('document.querySelectorAll("#sources li").length>=3')
+                popup.locator("#sources li").nth(2).wait_for()
                 popup.bring_to_front()
                 titles = popup.locator("#sources li").all_inner_texts()
                 assert len(titles) == 3 and not any("ignore.mp4" in t or "secret" in t for t in titles), (
@@ -298,6 +361,52 @@ def edge(root, web, source, exe, digest):
                 popup.get_by_text("已接单", exact=False).first.wait_for()
                 inspect(exe, await_result("main.mp4"), 90)
                 print("PASS Edge -> choose DASH 90p -> MP4 with AAC", flush=True)
+                page.bring_to_front()
+                page.goto(source + "/two.html")
+                mounts = page.locator('aside[aria-label="AeroGet 播放器下载"]:visible')
+                page.wait_for_function("document.querySelectorAll('aside:not([hidden])').length===2")
+                assert mounts.count() == 2
+                first = min(mounts.all(), key=lambda m: m.bounding_box()["y"])
+                check_position(page.locator("video").first, first)
+                first.click()
+                assert await_result("opaque.mp4").read_bytes() == (web / "movie180.mp4").read_bytes()
+                print(
+                    "PASS 2 player buttons, upper-right placement, extensionless MP4 via HTTP type",
+                    flush=True,
+                )
+                page.goto(source + "/only-blob.html")
+                mounts.first.wait_for()
+                mounts.first.click()
+                page.wait_for_timeout(250)
+                assert not (dest / "movie90.mp4").exists()
+                box = mounts.first.bounding_box()
+                assert box["height"] > 80, box
+                page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] - 23)
+                assert await_result("movie90.mp4").read_bytes() == (web / "movie90.mp4").read_bytes()
+                print("PASS Blob player, explicit candidate selection", flush=True)
+                page.goto(source + "/resources.html")
+                page.wait_for_timeout(550)
+                popup.evaluate('document.getElementById("rescan").click()')
+                popup.locator("#sources li").filter(has_text="stream").wait_for()
+                popup.bring_to_front()
+                assert popup.locator("#sources li").count() == 1
+                popup.locator("#sources button").click()
+                inspect(exe, await_result("stream.mp4"), 90)
+                print("PASS extensionless HLS via response, denied URL excluded", flush=True)
+                opts.bring_to_front()
+                page.bring_to_front()
+                page.goto(source+"/extra.html")
+                mounts.first.wait_for()
+                mounts.first.click()
+                assert await_result("extra.m4v").read_bytes()==(web/"extra.m4v").read_bytes()
+                print("PASS ordinary media keeps original bytes and extension",flush=True)
+                opts.bring_to_front()
+                opts.uncheck("#playerFloatEnabled")
+                page.bring_to_front()
+                page.goto(source + "/two.html")
+                page.wait_for_timeout(800)
+                assert not mounts.count()
+                print("PASS toggle disables floating buttons", flush=True)
             finally:
                 ctx.close()
 

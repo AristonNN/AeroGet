@@ -1,4 +1,4 @@
-"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v1.1.0）。"""
+"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v1.1.1）。"""
 
 from __future__ import annotations
 
@@ -104,20 +104,8 @@ def fmt_eta(seconds: float) -> str:
 
 
 def _category(name: str) -> str:
-    ext = Path(name).suffix.lower()
-    if ext in {".jpg", ".jpeg", ".webp", ".png", ".bmp", ".gif", ".svg", ".avif"}:
-        return "图片"
-    if ext in {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts"}:
-        return "视频"
-    if ext in {".mp3", ".flac", ".wav", ".aac", ".ogg", ".m4a", ".wma"}:
-        return "音频"
-    if ext in {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso"}:
-        return "压缩包"
-    if ext in {".exe", ".msi", ".apk", ".dmg", ".deb"}:
-        return "程序"
-    if ext in {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md", ".csv"}:
-        return "文档"
-    return "其他"
+    from .core.file_types import category
+    return category(name)
 
 
 @dataclass(eq=False)
@@ -153,7 +141,7 @@ class Bridge(QObject):
     phase = Signal(object, str)
     log = Signal(str)
     external_added = Signal(object, object)  # payload, Future
-    video_requested = Signal(str, object)  # HLS URL, Future
+    video_requested = Signal(str, str, object)  # HLS URL, Future
     handoff_preflight = Signal(object, object)  # request, failure
 
 
@@ -185,7 +173,7 @@ class Runner(QThread):
 class MainWindow(RecoveryControls, QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AeroGet · 视频下载 v1.1.0")
+        self.setWindowTitle("AeroGet · 视频下载 v1.1.1")
         self.setWindowIcon(QIcon(str(_ICON_PATH)))
         self._screen_hooked = False
         self._fit_available_screen(self.screen(), initial=True)
@@ -385,7 +373,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         left.addSpacing(10)
         foot = QHBoxLayout()
         foot.setContentsMargins(11, 0, 10, 0)
-        foot.addWidget(self._label("v1.1.0", "version"))
+        foot.addWidget(self._label("v1.1.1", "version"))
         foot.addStretch()
         self.btn_theme = self._btn("", "sun", self.toggle_theme, tip="切换主题")
         foot.addWidget(self.btn_theme)
@@ -1356,7 +1344,6 @@ class MainWindow(RecoveryControls, QMainWindow):
             self.video_dialog = dlg
         dlg = self.video_dialog
         if not dlg.running and not dlg.isVisible():
-            dlg.consent.setChecked(False)
             try:
                 initial, _ = manual_video_link(self.e_url.text())
             except ValueError:
@@ -1452,12 +1439,12 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.bridge.external_added.emit(payload, fut)
         return fut.result(timeout=10)
 
-    def _external_video(self, url: str, request_id: str) -> tuple[int, dict]:
+    def _external_video(self, url: str, request_id: str, kind: str) -> tuple[int, dict]:
         # The HTTP thread never touches Qt widgets or performs network downloads.
         if self._closing:
             return 503, {"error": "desktop-closing"}
         fut: Future = Future()
-        self.bridge.video_requested.emit(url, fut)
+        self.bridge.video_requested.emit(url, kind, fut)
         try:
             return fut.result(timeout=2)
         except TimeoutError:
@@ -1469,7 +1456,7 @@ class MainWindow(RecoveryControls, QMainWindow):
             except TimeoutError:
                 return 504, {"error": "video-queue-timeout"}
 
-    def _on_video_request(self, url, fut: Future) -> None:
+    def _on_video_request(self, url, kind, fut: Future) -> None:
         if not fut.set_running_or_notify_cancel():
             return
         if self._closing:
@@ -1481,14 +1468,10 @@ class MainWindow(RecoveryControls, QMainWindow):
         try:
             dlg = self.open_video()
             dlg.url_field.setText(url)
-            # The one-click button explicitly confirms permission; it does not forward
-            # browser credentials. Use the same parser, proxy and cleanup as manual HLS.
-            dlg.consent.setChecked(True)
-            dlg._start(from_extension=True)
+            dlg._start(from_extension=True,media_kind=kind)
             if dlg.running:
                 fut.set_result((202, {"accepted": True}))
             else:
-                dlg.consent.setChecked(False)
                 fut.set_result((500, {"error": "video-queue-failed"}))
         except Exception:
             fut.set_result((500, {"error": "video-queue-failed"}))
@@ -1597,7 +1580,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 "1. 在 Edge 打开 edge://extensions，开启“开发人员模式”\n"
                 f"2. 点“加载已解压的扩展”，选择 {Path(__file__).resolve().parent / 'extension'} 文件夹\n"
                 "3. 打开扩展选项，填入上面的端口和 Token，点“验证并保存配对”\n"
-                "4. 右键选择「用 AeroGet 下载」，或点击扩展提取当前页链接。\n5. 自动接管请使用随包 1.1.0 扩展。FlClash 请开启系统代理后选择「跟随系统代理」。"
+                "4. 右键选择「用 AeroGet 下载」，或点击扩展提取当前页链接。\n5. 自动接管请使用随包 1.1.1 扩展。FlClash 请开启系统代理后选择「跟随系统代理」。"
             )
         )
         layout.addStretch(1)
@@ -1972,7 +1955,7 @@ def main() -> int:
         try:
             import ctypes
 
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AeroGet.Independent.V110")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AeroGet.Independent.V111")
         except Exception:  # noqa: BLE001
             pass
     app = QApplication.instance() or QApplication([])

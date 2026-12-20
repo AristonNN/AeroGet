@@ -112,7 +112,7 @@ def _parts(text: str):
     except ValueError:
         _fail("无法解析 HLS 地址。")
     if not public_query(parts.query):
-        _fail("地址带有鉴权或不支持的参数，未发送请求。")
+        _fail("清单中的地址含凭据或参数格式无效，未请求该资源。")
     _checked_path(parts.path)
     return parts
 
@@ -267,8 +267,9 @@ def parse_hls(data: bytes, base_url: str, *, allow_discontinuities=False) -> Man
                 if len(master) > MAX_VARIANTS:
                     _fail("HLS 清晰度选项过多。")
             else:
-                if not urlsplit(uri).path.lower().endswith(".ts"):
-                    _fail("只接管扩展名为 .ts 的 MPEG-TS 分段。")
+                leaf = urlsplit(uri).path.rsplit("/", 1)[-1].lower()
+                if not leaf or ("." in leaf and not leaf.endswith(".ts")):
+                    _fail("仅支持 MPEG-TS 分段，不支持此媒体格式。")
                 segments.append(uri)
                 if len(segments) > MAX_SEGMENTS:
                     _fail("HLS 分段数超过这一版本的限制。")

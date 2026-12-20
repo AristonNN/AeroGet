@@ -15,18 +15,18 @@ def public_query(value):
         return False
     return bool(items) and all(
         re.fullmatch(r"[a-zA-Z0-9_.-]{1,48}", k)
-        and not re.search(
-            r"auth|sig|token|key|cookie|pass|session|credential|secret|expires?|policy|jwt|ticket|^sid$|^hdn|^wstime$|^deadline$",
+        and not re.fullmatch(
+            r"(?:.*[._-])?(?:auth(?:orization)?|(?:access|refresh|id)?token|cookie|password|passwd|pass|session(?:id)?|credential|secret|jwt|ticket|sid|key|api_?key|private_?key|bearer)",
             k,
             re.I,
         )
-        and len(v) <= 256
+        and len(v) <= 1536
         and not re.search(r"[\x00-\x1f\x7f\\;]", v)
         for k, v in items
     )
 
 
-def media_address(value):
+def media_address(value, kind=None):
     if (
         not isinstance(value, str)
         or not value.isascii()
@@ -45,7 +45,11 @@ def media_address(value):
             and u.port != 0
             and not u.netloc.endswith(":")
             and public_query(u.query)
-            and u.path.lower().endswith((".mp4", ".mpd", ".m3u8"))
+            and kind in ("mp4", "m3u8", "mpd")
+            and not u.path.lower().endswith((".m4s", ".ts", ".cmfv", ".cmfa", ".key"))
+            and (
+                not u.path.lower().endswith((".mp4", ".mpd", ".m3u8")) or u.path.lower().endswith("." + kind)
+            )
         )
     except ValueError:
         return False

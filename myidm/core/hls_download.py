@@ -56,7 +56,7 @@ def _parts(url: str):
     ):
         raise HLSDownloadError("媒体地址无效")
     if "#" in url or not public_query(url.partition("?")[2]):
-        raise HLSDownloadError("暂不支持带鉴权、特殊参数或片段的视频地址")
+        raise HLSDownloadError("媒体链接含凭据、非法参数或片段标识，未请求该地址")
     try:
         p = urlsplit(url)
         port = p.port
@@ -108,7 +108,9 @@ class _CheckedRoute(routes.Route):
 
 
 @asynccontextmanager
-async def _response(url: str, route: _CheckedRoute, *, limit: int, timeout: int, complete: bool, dash=False):
+async def _response(
+    url: str, route: _CheckedRoute, *, limit: int, timeout: int, complete: bool, dash=False, require_mp4=False
+):
     conn = net.Conn(url, proxy=route)
     try:
         async with asyncio.timeout(timeout):
@@ -130,6 +132,8 @@ async def _response(url: str, route: _CheckedRoute, *, limit: int, timeout: int,
             if complete and not (transfer or length is not None):
                 raise HLSDownloadError("分片未声明可验证的 HTTP 长度或分块结束标记")
             mime = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if require_mp4 and mime != "video/mp4":
+                raise HLSDownloadError("该地址的响应类型已变化，未收到视频 MP4。")
             if mime in {"text/html", "application/xhtml+xml", "application/json"} or (
                 mime == "application/dash+xml" and not dash
             ):
@@ -355,12 +359,15 @@ async def download_hls(
             temp.unlink(missing_ok=True)
 
 
-async def download_clear_mp4(url: str, dest: Path, *, proxy=None, on_progress=None, local_remux=None) -> Path:
+async def download_clear_mp4(
+    url: str, dest: Path, *, proxy=None, on_progress=None, local_remux=None, response_hint=False
+) -> Path:
     """Fetch clear MP4 without browser credentials and publish only after format/decoding validation."""
     dest = Path(dest)
     if dest.suffix.lower() != ".mp4" or not isinstance(local_remux, Remuxer):
         raise HLSDownloadError("直链 MP4 下载需要经校验的本机 FFmpeg。")
-    if not _parts(url).path.lower().endswith(".mp4"):
+    unnamed = not _parts(url).path.lower().endswith(".mp4")
+    if unnamed and not response_hint:
         raise HLSDownloadError("仅接受公开 MP4 直链。")
     await asyncio.to_thread(local_remux.checked_exe)
     base = proxy if isinstance(proxy, routes.Route) else routes.Route(proxy)
@@ -369,7 +376,9 @@ async def download_clear_mp4(url: str, dest: Path, *, proxy=None, on_progress=No
     with tempfile.TemporaryDirectory(prefix=".aeroget-direct-mp4-", dir=dest.parent) as temp_dir:
         target = Path(temp_dir) / "video.mp4"
         async with asyncio.timeout(DOWNLOAD_TIMEOUT):
-            async with _response(url, route, limit=MAX_BYTES, timeout=DOWNLOAD_TIMEOUT, complete=True) as (
+            async with _response(
+                url, route, limit=MAX_BYTES, timeout=DOWNLOAD_TIMEOUT, complete=True, require_mp4=unnamed
+            ) as (
                 _,
                 stream,
             ):

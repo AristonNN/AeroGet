@@ -1,17 +1,26 @@
-// Same public-address policy in the isolated player script and the service worker.
-function publicSource(raw, base) {
+// Only pass the site's original resource address, never cookies or custom headers.
+function ordinaryMedia(kind) {
+  return /^(?:3gp|asf|avi|flv|m4v|mkv|mov|mpe|mpeg|mpg|ogv|qt|rm|rmvb|vob|wmv|webm|mp3|aac|aif|m4a|mpa|ogg|ra|wav|wma)$/i.test(kind || "");
+}
+function mediaKind(value) {
+  try {const ext=new URL(value).pathname.match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase();
+    return ordinaryMedia(ext) || ["mp4","mpd","m3u8"].includes(ext) ? ext : null;}
+  catch {return null;}
+}
+function publicSource(raw, base, kind) {
   if (typeof raw !== "string" || !raw || /[\s\\]/.test(raw) || raw.length>4096) return null;
   try {
-    const u = new URL(raw, base);
-    u.hash = "";
+    const u=new URL(raw,base);
+    u.hash="";
+    const named=mediaKind(u.href);
     if (!/^https?:$/.test(u.protocol) || u.username || u.password || u.href.length>4096 ||
-        !/\.(mp4|mpd|m3u8)$/i.test(u.pathname) || u.search.length>2049 ||
-        u.searchParams.size>32 || /%(?![0-9a-f]{2})/i.test(u.search)) return null;
+        (!["mp4","m3u8","mpd"].includes(kind || named) && !ordinaryMedia(named)) || (kind && named && named!==kind) ||
+        /\.(?:m4s|cmfa|cmfv|ts|key)$/i.test(u.pathname) ||
+        u.search.length>2049 || u.searchParams.size>32 || /%(?![0-9a-f]{2})/i.test(u.search)) return null;
     for (const [k,v] of u.searchParams) {
-      if (!/^[a-z0-9_.-]{1,48}$/i.test(k) || v.length>256 || /[\x00-\x1f\x7f\\;]/.test(v) ||
-          /auth|sig|token|key|cookie|pass|session|credential|secret|expires?|policy|jwt|ticket|^sid$|^hdn|^wstime$|^deadline$/i.test(k)) return null;
+      if (!/^[a-z0-9_.-]{1,48}$/i.test(k) || v.length>1536 || /[\x00-\x1f\x7f\\;]/.test(v) ||
+          /^(?:.*[._-])?(?:auth(?:orization)?|(?:access|refresh|id)?token|cookie|password|passwd|pass|session(?:id)?|credential|secret|jwt|ticket|sid|key|api_?key|private_?key|bearer)$/i.test(k)) return null;
     }
     return u.href;
-  } catch { return null; }
+  } catch {return null;}
 }
-

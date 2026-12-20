@@ -15,7 +15,7 @@ import tempfile
 PINNED_WHEEL = "0.8.1"
 PINNED_FFMPEG = "3256173f3f8bffd7df12227c68adf68025edb1832273a9530688a7bb1ed8edec"
 WHEEL_BINARY = "imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v9.0.2.exe"
-PROFILE = "AeroGet-1.1.0-Independent"
+PROFILE = "AeroGet-1.1.1-Independent"
 
 def digest(path: Path) -> str:
     with path.open("rb") as fd:

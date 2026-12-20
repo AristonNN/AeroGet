@@ -11,7 +11,6 @@ from urllib.parse import unquote, urlsplit
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QDialog,
     QHBoxLayout,
@@ -25,7 +24,7 @@ from PySide6.QtWidgets import (
 from .core.net import HttpError
 
 
-def manual_video_link(text: str) -> tuple[str, str]:
+def manual_video_link(text: str, media_kind=None) -> tuple[str, str]:
     """Classify by the path suffix only; never fetch a page to discover videos."""
     url = text.strip()
     if not url or any(c.isspace() or ord(c) < 32 for c in url):
@@ -41,6 +40,8 @@ def manual_video_link(text: str) -> tuple[str, str]:
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("请勿在链接中填写用户名或密码。")
     suffix = PurePosixPath(unquote(parsed.path)).suffix.casefold()
+    if media_kind in ("mp4", "m3u8", "mpd"):
+        suffix = "." + media_kind
     if suffix not in (".mp4", ".webm", ".m3u8", ".mpd"):
         raise ValueError("请输入 MP4、WebM 或未加密 M3U8、MPD 的直接链接，不支持网页链接。")
     return parsed.scheme.casefold() + url[url.index(":") :], suffix
@@ -49,8 +50,15 @@ def manual_video_link(text: str) -> tuple[str, str]:
 def safe_error(exc: Exception) -> str:
     if isinstance(exc, TimeoutError):
         return "请求或处理超时。本次未保存文件。"
-    if isinstance(exc, HttpError) and exc.status in (401, 403):
-        return f"服务器拒绝访问（HTTP {exc.status}）。本次未保存文件。"
+    if isinstance(exc, HttpError):
+        reason = {
+            401: "网站要求登录或认证",
+            403: "网站拒绝访问或链接已失效",
+            404: "找不到媒体资源",
+            410: "链接已失效",
+            429: "网站限制了请求频率",
+        }.get(exc.status, "服务器未返回可用媒体")
+        return f"{reason}（HTTP {exc.status}）。本次未保存文件。"
     text = re.sub(r"(?i)\b(?:https?|socks5)://[^\s]+", "[地址已隐藏]", str(exc))
     text = " ".join(text.split())[:320]
     return text or type(exc).__name__
@@ -121,9 +129,6 @@ class VideoDialog(QDialog):
         self.url_field.textChanged.connect(self._sync_url)
         self.url_field.returnPressed.connect(lambda: self._start())
         box.addWidget(self.url_field)
-        self.consent = QCheckBox("我有权下载这段未加密的公开视频。")
-        self.consent.setVisible(False)
-        box.addWidget(self.consent)
         choice = QHBoxLayout()
         self.quality = QComboBox()
         self.quality.setAccessibleName("清单提供的画质")
@@ -207,12 +212,10 @@ class VideoDialog(QDialog):
             _, suffix = manual_video_link(text)
         except ValueError:
             suffix = ""
-        self.consent.setChecked(False)
-        self.consent.setVisible(suffix in (".m3u8", ".mpd"))
         self.start_button.setText({".mpd": "下载 DASH", ".m3u8": "下载 HLS"}.get(suffix, "加入队列"))
 
     def _set_running(self, busy):
-        for widget in (self.url_field, self.consent, self.start_button):
+        for widget in (self.url_field, self.start_button):
             widget.setEnabled(not busy)
         if busy:
             self.progress.setRange(0, 0)
@@ -220,21 +223,17 @@ class VideoDialog(QDialog):
         self.stop_button.setVisible(busy)
         self.stop_button.setEnabled(busy)
 
-    def _start(self, *, from_extension=False):
+    def _start(self, *, from_extension=False, media_kind=None):
         if self.running:
             return
         try:
-            url, suffix = manual_video_link(self.url_field.text())
+            url, suffix = manual_video_link(self.url_field.text(), media_kind)
         except ValueError as exc:
             self.status_line.setText(str(exc))
             return
         if suffix not in (".m3u8", ".mpd") and not from_extension:
             self.accept()
             self.direct_requested.emit(url)
-            return
-        if not self.consent.isChecked():
-            self.status_line.setText("请确认你有权下载此视频。尚未发起网络请求。")
-            self.consent.setFocus()
             return
 
         async def choose(labels):
@@ -263,7 +262,9 @@ class VideoDialog(QDialog):
 
                     download = partial(download_dash, local_remux=remux, choose=choose)
                 elif from_extension and suffix == ".mp4":
-                    download = partial(download_clear_mp4, local_remux=remux)
+                    download = partial(
+                        download_clear_mp4, local_remux=remux, response_hint=media_kind == "mp4"
+                    )
                 else:
                     download = partial(download_hls, local_remux=remux, choose=choose)
         except ImportError:
@@ -277,6 +278,7 @@ class VideoDialog(QDialog):
             self._progress_signal.emit(job, done, total, written)
 
         job = _HlsJob(self._runner, url, Path(dest), proxy, download, progress)
+        job.media_suffix = suffix
         self._job = job
         self._set_running(True)
         self.status_line.setText("正在检查视频与来源…")
@@ -332,7 +334,6 @@ class VideoDialog(QDialog):
         self.quality.hide()
         self.confirm_quality.hide()
         self._set_running(False)
-        self.consent.setChecked(False)
         if kind == "done":
             self.progress.setRange(0, 1000)
             self.progress.setValue(1000)
@@ -342,9 +343,7 @@ class VideoDialog(QDialog):
             self.status_line.setText("已取消视频下载。")
         else:
             self.progress.hide()
-            kind_name = {".mp4": "MP4", ".mpd": "DASH", ".m3u8": "HLS"}.get(
-                Path(urlsplit(job.url).path).suffix.lower(), "视频"
-            )
+            kind_name = {".mp4": "MP4", ".mpd": "DASH", ".m3u8": "HLS"}.get(job.media_suffix, "视频")
             self.status_line.setText(kind_name + " 下载失败：" + payload)
         close_parent = self._close_parent_after_cleanup
         close_dialog = self._close_dialog_after_cleanup

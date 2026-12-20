@@ -8,6 +8,7 @@ async function load(){
   byId("autoEnabled").checked=stored.autoEnabled===true;
   byId("playerFloatEnabled").checked=stored.playerFloatEnabled!==false;
   for(const key of ["autoTypes","autoMin","autoSites","autoExclude"])byId(key).value=stored[key];
+  countTypes();
   const port=Number(stored.port);
   $port.value=Number.isInteger(port)&&port>=1&&port<=65535?String(port):"";
   $token.value=String(stored.token||"");
@@ -16,7 +17,7 @@ async function load(){
   else status("已填的端口和 Token 尚未验证；请与桌面端核对后，点「验证并保存配对」。");
 }
 function readForm(){
-  if(!$port.value.trim())throw new Error("请填写AeroGet 1.1.0 桌面端「浏览器扩展」状态行的实际端口。只粘贴 Token 还不能配对。");
+  if(!$port.value.trim())throw new Error("请填写AeroGet 1.1.1 桌面端「浏览器扩展」状态行的实际端口。只粘贴 Token 还不能配对。");
   const port=Number($port.value);
   if(!Number.isInteger(port)||port<1||port>65535)throw new Error("端口必须是 1–65535 的整数。");
   const token=$token.value.trim();
@@ -44,7 +45,7 @@ async function saveRules(){
     const cfg={autoEnabled:byId("autoEnabled").checked};
     for(const key of ["autoTypes","autoSites","autoExclude"])cfg[key]=byId(key).value.trim();
     cfg.autoMin=byId("autoMin").valueAsNumber;
-    if(cfg.autoEnabled)compileRules(cfg);
+    if(cfg.autoEnabled || cfg.autoTypes)compileRules(cfg);
     if(!Number.isFinite(cfg.autoMin))cfg.autoMin=AUTO_DEFAULTS.autoMin;
     await chrome.storage.local.set(cfg);
     $rules.textContent="已保存普通下载规则。自动接管仍需要先验证并保存配对。";
@@ -62,4 +63,13 @@ byId("playerFloatEnabled").addEventListener("change",async event=>{
   await Promise.allSettled(tabs.map(tab=> Number.isInteger(tab.id)
     ? chrome.tabs.sendMessage(tab.id,{type:"aeroget-player-setting-update",enabled}) : null));
 });
+function countTypes() {
+  byId("typeCount").textContent="当前 "+new Set(words(byId("autoTypes").value)).size+" 条";
+}
+byId("autoTypes").oninput=countTypes;
+byId("restoreTypes").onclick=()=>{
+  byId("autoTypes").value=AUTO_DEFAULTS.autoTypes;
+  countTypes();
+  $rules.textContent="已填入全部类型，点击保存普通下载规则后生效。";
+};
 load();

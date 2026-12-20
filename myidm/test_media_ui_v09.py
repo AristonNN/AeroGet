@@ -78,7 +78,7 @@ class ManualVideoUI(unittest.TestCase):
             runpy.run_module("myidm", run_name="__main__")
         self.assertEqual(exit_code.exception.code, 0)
         self.assertEqual(len(observed), 1)
-        self.assertIn("v1.1.0", observed[0][0])
+        self.assertIn("v1.1.1", observed[0][0])
         self.assertTrue(observed[0][1].resolve().is_relative_to(self.root))
         win = self.window()
         dlg = self.open_dialog(win)
@@ -95,7 +95,7 @@ class ManualVideoUI(unittest.TestCase):
         with self.assertRaises(ValueError):
             manual_video_link("https://example.test/article.html")
 
-    def test_confirmation_large_count_and_failure_cleanup(self):
+    def test_one_click_large_count_and_failure_cleanup(self):
         win = self.window()
         dlg = self.open_dialog(win)
         progress_release = threading.Event()
@@ -111,11 +111,8 @@ class ManualVideoUI(unittest.TestCase):
 
         dlg._downloader = sample
         dlg.url_field.setText("https://example.test/test.m3u8")
-        self.assertTrue(dlg.consent.isVisible())
-        dlg.start_button.click()
+        self.assertFalse(hasattr(dlg,"consent"))
         self.assertEqual(calls, [])
-        self.assertIn("尚未发起网络请求", dlg.status_line.text())
-        dlg.consent.setChecked(True)
         dlg.start_button.click()
         self.until(lambda: "3,512,000,123" in dlg.status_line.text())
         self.assertNotEqual(calls[0][0], main_thread)
@@ -126,7 +123,7 @@ class ManualVideoUI(unittest.TestCase):
         self.until(lambda: not dlg.running)
         self.assertIn("HLS 下载失败", dlg.status_line.text())
         self.assertNotIn("hide-me", dlg.status_line.text())
-        self.assertFalse(dlg.consent.isChecked())
+        self.assertTrue(dlg.start_button.isEnabled())
 
     def test_closing_main_waits_for_runner_cleanup(self):
         win = self.window()
@@ -146,7 +143,6 @@ class ManualVideoUI(unittest.TestCase):
 
         dlg._downloader = slow
         dlg.url_field.setText("http://127.0.0.1:9/fixture.m3u8")
-        dlg.consent.setChecked(True)
         dlg.start_button.click()
         self.until(started.is_set)
         win.close()
@@ -186,7 +182,6 @@ class ManualVideoUI(unittest.TestCase):
         dlg.url_field.setText(f"http://127.0.0.1:{origin.server_port}/manual.m3u8")
         dlg.start_button.click()
         self.assertEqual(observations, [])
-        dlg.consent.setChecked(True)
         dlg.start_button.click()
         self.until(lambda: not dlg.running)
         self.assertIn("已保存", dlg.status_line.text())

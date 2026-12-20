@@ -100,4 +100,4 @@ chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
     cfg=>reply({enabled:cfg.playerFloatEnabled!==false}),()=>reply({enabled:false}));
   return true;
 });
-importScripts("public-source.js","rules.js","handoff.js","video-worker.js");
+importScripts("public-source.js","media-responses.js","rules.js","handoff.js","video-worker.js");
