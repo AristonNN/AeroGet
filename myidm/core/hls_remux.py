@@ -323,72 +323,129 @@ async def verified_mp4(remuxer: Remuxer, source: Path, target: Path, *, before=N
                  or abs((before.audio.end - before.last) - (after.audio.end - after.last)) > 0.055))):
         raise RemuxError("MP4 帧数、音轨或时长与下载内容不一致。")
 
+def _clear_mp4_tracks(path: Path) -> tuple[int, bool]:
+    """Return clear AAC track count and presence of a legacy timed-text track."""
+    protected = {b"pssh", b"uuid", b"encv", b"enca", b"enct", b"sinf", b"schm", b"schi",
+                 b"tenc", b"senc", b"saiz", b"saio"}
+    with path.open("rb") as f:
+        size = path.stat().st_size
+        if not 12 <= size < MAX_BYTES:
+            raise RemuxError("MP4 为空或超出上限。")
+        budget = 100_000
+
+        def boxes(start, end, *, root=False):
+            nonlocal budget
+            at = start
+            while at < end:
+                budget -= 1
+                if budget < 0 or end-at < 8:
+                    raise RemuxError("MP4 的容器结构超限或已截断。")
+                f.seek(at)
+                header = f.read(8)
+                n, kind = int.from_bytes(header[:4], "big"), header[4:]
+                body = at+8
+                if root and at == start and kind != b"ftyp":
+                    raise RemuxError("响应不是 MP4 容器。")
+                if n == 1:
+                    if end-at < 16:
+                        raise RemuxError("MP4 扩展长度已截断。")
+                    n = int.from_bytes(f.read(8), "big")
+                    body += 8
+                if n == 0:
+                    if not root or kind != b"mdat":
+                        raise RemuxError("MP4 容器长度无效。")
+                    n = end-at
+                if n < body-at or at+n > end:
+                    raise RemuxError("MP4 容器长度无效。")
+                if kind in protected:
+                    raise RemuxError("不支持受保护或附加数据类型不明的 MP4。")
+                yield kind, body, at+n
+                at += n
+
+        def select(items, kind, maximum=1):
+            matches = [(a,b) for k,a,b in items if k == kind]
+            if not 1 <= len(matches) <= maximum:
+                raise RemuxError("MP4 容器缺少唯一或支持数量的轨道结构。")
+            return matches
+
+        def leaf(start, end, limit, min_len):
+            if not min_len <= end-start <= limit:
+                raise RemuxError("MP4 轨道说明长度无效。")
+            f.seek(start)
+            data = f.read(end-start)
+            if len(data) != end-start:
+                raise RemuxError("MP4 轨道说明被截断。")
+            return data
+
+        top = list(boxes(0, size, root=True))
+        [(moov_start, moov_end)] = select(top, b"moov")
+        if not any(k == b"mdat" and b > a for k,a,b in top):
+            raise RemuxError("MP4 缺少视频样本。")
+        if any(k == b"moof" for k,_,_ in top):
+            raise RemuxError("此直链预览不支持碎片式 MP4 容器。")
+        moov = list(boxes(moov_start, moov_end))
+        if any(k == b"mvex" for k,_,_ in moov):
+            raise RemuxError("此直链预览不支持碎片式 MP4 容器。")
+        formats = []
+        for a,b in select(moov, b"trak", maximum=4):
+            [(a,b)] = select(list(boxes(a,b)),b"mdia")
+            metadata = list(boxes(a,b))
+            [(start,end)] = select(metadata,b"hdlr")
+            handler = leaf(start,end,4096,24)
+            [(a,b)] = select(metadata,b"minf")
+            [(a,b)] = select(list(boxes(a,b)),b"stbl")
+            [(a,b)] = select(list(boxes(a,b)),b"stsd")
+            desc = leaf(a,b,1024**2,24)
+            if desc[:8] != b"\x00\x00\x00\x00\x00\x00\x00\x01":
+                raise RemuxError("暂不支持复杂 MP4 轨道描述。")
+            entries = list(boxes(a+8,b))
+            if len(entries)!=1:
+                raise RemuxError("MP4 样本描述不是单一格式。")
+            entry, pos, end = entries[0]
+            pair = handler[8:12], entry
+            if pair in ((b"vide",b"avc1"),(b"vide",b"avc3")):
+                offset = 78
+            elif pair == (b"soun",b"mp4a"):
+                entrydata=leaf(pos,end,1024**2,28)
+                version=int.from_bytes(entrydata[8:10],"big")
+                if version not in (0,1):
+                    raise RemuxError("MP4 AAC 样本描述版本不受支持。")
+                offset = 28 if version==0 else 44
+            elif pair == (b"text",b"text"):
+                text=leaf(pos,end,65536,16)
+                if any(marker in text for marker in protected):
+                    raise RemuxError("MP4 文字轨道含有不支持的保护信息。")
+                formats.append("text")
+                continue
+            else:
+                raise RemuxError("MP4 轨道与已支持的明文 H.264、AAC 或旧式文字字幕不匹配。")
+            if pos+offset>end:
+                raise RemuxError("MP4 样本描述长度无效。")
+            for kind,x,y in boxes(pos+offset,end):
+                if kind==b"wave":
+                    # QuickTime version 1 audio examples wrap ES metadata here.
+                    tuple(boxes(x,y))
+            formats.append("video" if offset==78 else "audio")
+        video, audio, text = (formats.count(k) for k in ("video","audio","text"))
+        if video!=1 or audio>2 or text>1 or (text and audio!=2):
+            raise RemuxError("MP4 轨道组合不受支持。")
+        return audio, bool(text)
+
 
 async def check_clear_mp4(remuxer: Remuxer, path: Path) -> None:
-    """Accept only recognizable ISO BMFF with clear H.264/AAC, and decode the entire file."""
-    def inspect():
-        # Inspect track sample descriptions, not a substring scan of sample payloads.
-        with path.open("rb") as f:
-            size = path.stat().st_size
-            budget, video, audio = 100_000, 0, 0
-            def boxes(start, end, depth=0):
-                nonlocal budget, video, audio
-                at = start
-                first = True
-                while at < end:
-                    budget -= 1
-                    if budget < 0 or end-at < 8:
-                        raise RemuxError("MP4 的容器结构超限或已截断。")
-                    f.seek(at)
-                    header = f.read(8)
-                    n, kind = int.from_bytes(header[:4], "big"), header[4:]
-                    base = at+8
-                    if not depth and first and kind != b"ftyp":
-                        raise RemuxError("响应不是 MP4 容器。")
-                    if n == 1:
-                        n = int.from_bytes(f.read(8), "big")
-                        base += 8
-                    if n == 0:
-                        n = end-at
-                    if n < base-at or at+n > end:
-                        raise RemuxError("MP4 容器长度无效。")
-                    if kind == b"pssh":
-                        raise RemuxError("不支持受保护的 MP4。")
-                    if kind in (b"moov", b"trak", b"mdia", b"minf", b"stbl"):
-                        if depth >= 6:
-                            raise RemuxError("MP4 结构层级超限。")
-                        boxes(base, at+n, depth+1)
-                    if kind == b"stsd":
-                        if at+n-base < 16:
-                            raise RemuxError("MP4 无法读取轨道格式。")
-                        f.seek(base)
-                        head = f.read(16)
-                        entry_size = int.from_bytes(head[8:12], "big")
-                        if int.from_bytes(head[4:8], "big") != 1 or not 8 <= entry_size == at+n-base-8:
-                            raise RemuxError("暂不支持复杂 MP4 轨道描述。")
-                        track = head[12:16]
-                        if track in (b"avc1", b"avc3"):
-                            video += 1
-                        elif track == b"mp4a":
-                            audio += 1
-                        else:
-                            raise RemuxError("仅支持无加密的 H.264 视频与可选 AAC 音轨。")
-                    at += n
-                    first = False
-            if not 12 <= size < MAX_BYTES:
-                raise RemuxError("MP4 为空或超出上限。")
-            boxes(0, size)
-            if video != 1 or audio > 1:
-                raise RemuxError("MP4 不是单路视频和可选单路音频。")
-            return bool(audio)
-    has_audio = await asyncio.to_thread(inspect)
+    """Decode each supported clear track; publication preserves all original bytes."""
+    audio_count, has_text = await asyncio.to_thread(_clear_mp4_tracks, path)
     exe = await asyncio.to_thread(remuxer.checked_exe)
-    # Direct MP4s may use edit lists or a short final AAC frame. These are
-    # normal container semantics, not HLS discontinuities. Decode all tracks,
-    # with bounds, without requiring the fixed-size AAC framing used for TS.
-    frames, samples = 0, 0
-    def line(text):
-        nonlocal frames, samples
+    frames = 0
+    source = []
+    stream_headers = True
+
+    def video_line(text):
+        nonlocal frames, stream_headers
+        if text.startswith(("Output #", "Stream mapping:")):
+            stream_headers = False
+        if stream_headers and (header := _HEADER.match(text)):
+            source.append(header[1])
         if "[Parsed_showinfo" in text and (entry := _FRAME.search(text)):
             ix, pts, _, w, h = entry.groups()
             if (int(ix) != frames or not 0 <= float(pts) <= MAX_SECONDS
@@ -397,23 +454,56 @@ async def check_clear_mp4(remuxer: Remuxer, path: Path) -> None:
             frames += 1
             if frames > MAX_FRAMES:
                 raise RemuxError("MP4 视频帧数超限。")
-        if "[Parsed_ashowinfo" in text and (entry := _AUDIO.search(text)):
-            _, pts, _, channels, _, rate, n = entry.groups()
-            if (not 0 <= float(pts) <= MAX_SECONDS or not 1 <= int(channels) <= 2
-                    or int(rate) not in (44100,48000) or not 1 <= int(n) <= 2048):
-                raise RemuxError("MP4 音轨参数不受支持。")
-            samples += int(n)
-            if samples > MAX_SECONDS*48000:
-                raise RemuxError("MP4 音轨超出时长限制。")
-    source_args = ("-max_streams","3","-f","mov","-threads","1","-i",path.name)
+
+    n = 1+audio_count+int(has_text)
+    # Protocol whitelist in _proc is file-only; also disallow external MOV data
+    # references explicitly. Subtitles are decoded to a disposable stream.
+    source_args = ("-max_streams",str(n),"-f","mov","-enable_drefs","0","-use_absolute_path","0",
+                   "-threads","1","-i",path.name)
     await _proc(exe,path.parent,(
         *source_args,"-map","0:v:0","-an","-sn","-dn","-filter_threads","1",
         "-vf","showinfo=checksum=0","-fps_mode","passthrough","-f","null","-",
-    ),line)
-    if has_audio:
+    ),video_line)
+    decoded_text = sum(x.startswith(("Subtitle: text ", "Subtitle: mov_text "))
+                       and "(text / 0x74786574)" in x for x in source)
+    opaque_legacy_text = sum(x.startswith("Data: bin_data (text / 0x74786574)") for x in source)
+    if (not frames or len(source)!=n
+            or sum(x.startswith("Video: h264 ") for x in source)!=1
+            or sum(x.startswith("Audio: aac ") for x in source)!=audio_count
+            or decoded_text + opaque_legacy_text != int(has_text)):
+        raise RemuxError("MP4 实际解码轨道和声明的明文格式不一致。")
+
+    # A good default track must not hide a corrupted second language track.
+    for track in range(audio_count):
+        samples = 0
+        rate_channels = None
+        def audio_line(text):
+            nonlocal samples, rate_channels
+            if "[Parsed_ashowinfo" in text and (entry := _AUDIO.search(text)):
+                _, pts, _, channels, _, rate, nframe = entry.groups()
+                key = int(rate), int(channels)
+                if (not 0 <= float(pts) <= MAX_SECONDS or not 1 <= key[1] <= 2
+                        or key[0] not in (44100,48000) or not 1 <= int(nframe) <= 2048
+                        or rate_channels not in (None, key)):
+                    raise RemuxError("MP4 音轨参数不受支持。")
+                rate_channels = key
+                samples += int(nframe)
+                if samples > MAX_SECONDS*key[0]:
+                    raise RemuxError("MP4 音轨超出时长限制。")
         await _proc(exe,path.parent,(
-            *source_args,"-map","0:a:0","-vn","-sn","-dn","-filter_threads","1","-af",
+            *source_args,"-map",f"0:a:{track}","-vn","-sn","-dn","-filter_threads","1","-af",
             "ashowinfo","-f","null","-",
-        ),line)
-    if not frames or bool(samples) != has_audio:
-        raise RemuxError("无法完整解码 MP4 音视频。")
+        ),audio_line)
+        if not samples:
+            raise RemuxError("无法完整解码一条 MP4 音轨。")
+    if decoded_text:
+        await _proc(exe,path.parent,(
+            *source_args,"-map","0:s:0","-vn","-an","-dn","-c:s","srt","-f","srt","-",
+        ),lambda _line:None)
+    elif opaque_legacy_text:
+        # Some conforming legacy text tracks are surfaced by FFmpeg as bin_data.
+        # We already verified the exact text/text structural pairing and text
+        # codec tag. Demux all packets only; original bytes are kept on publish.
+        await _proc(exe,path.parent,(
+            *source_args,"-map","0:d:0","-vn","-an","-sn","-c:d","copy","-f","data","-",
+        ),lambda _line:None)

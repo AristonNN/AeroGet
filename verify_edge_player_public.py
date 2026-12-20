@@ -8,7 +8,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from shutil import copy2
 import os,re,subprocess,sys,time,site,json,argparse
-from hashlib import file_digest
+from hashlib import file_digest, sha256
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 from myidm.core.hls_manifest import parse_hls
 from imageio_ffmpeg import get_ffmpeg_exe
@@ -22,9 +24,12 @@ parser=argparse.ArgumentParser()
 parser.add_argument("--only-hls", action="store_true")
 parser.add_argument("--hls-wait", type=int, default=150)
 parser.add_argument("--mp4-only", action="store_true", help="Fast public MP4 independent acceptance.")
+parser.add_argument("--mp4-site", choices=("samplelib","w3schools"), help="Select one public direct MP4 page.")
 parser.add_argument("--lowest-hls", action="store_true", help="Select lowest public BBB rendition using the demo's existing Hls API.")
 args=parser.parse_args()
 if args.only_hls and args.mp4_only: parser.error("Select one mode.")
+if args.mp4_site:
+    URLs=[u for u in URLs if args.mp4_site in u]
 if args.only_hls: URLs=[]
 mp4_passed=False
 hls_passed=False
@@ -85,6 +90,29 @@ with TemporaryDirectory(prefix="ae-",ignore_cleanup_errors=True) as p, sync_play
                             ffmpeg("-f","mov","-i",output,"-map","0:v:0","-f","null","-")
                             audio=ffmpeg("-f","mov","-i",output,"-map","0:a:0","-f","s16le","-")
                             print("audio present/non-silent",bool(audio and any(audio)),flush=True)
+                            if args.mp4_site=="w3schools":
+                                from myidm.core import proxy
+                                from myidm.core.hls_download import _CheckedRoute, _response
+                                from myidm.core.hls_remux import _clear_mp4_tracks
+                                canonical="https://www.w3schools.com/html/mov_bbb.mp4"
+                                assert info["src"]==canonical and _clear_mp4_tracks(output)==(2,True)
+                                async def public_original():
+                                    async with _response(canonical,_CheckedRoute(proxy.Route(None),canonical),
+                                            limit=8*1024**2,timeout=15,complete=True) as (_,parts):
+                                        return b"".join([chunk async for chunk in parts])
+                                with ThreadPoolExecutor(max_workers=1) as pool:
+                                    original=pool.submit(lambda:asyncio.run(public_original())).result(timeout=22)
+                                saved=output.read_bytes()
+                                assert saved==original, "saved MP4 not byte-identical to the original response"
+                                print("W3 MP4 byte-identical SHA256",sha256(saved).hexdigest(),flush=True)
+                                for i in range(2):
+                                    decoded=ffmpeg("-f","mov","-i",output,"-map",f"0:a:{i}","-f","s16le","-")
+                                    assert any(decoded)
+                                    print("W3 original audio",i,"decoded PCM bytes",len(decoded),
+                                          "SHA256",sha256(decoded).hexdigest(),flush=True)
+                                legacy=ffmpeg("-f","mov","-i",output,"-map","0:d:0","-c:d","copy","-f","data","-")
+                                print("W3 exact legacy text-track packet bytes demuxed",len(legacy),
+                                      "native data track was preserved, not converted",flush=True)
                             print("PUBLIC MP4 PASSED",output.name, output.stat().st_size,len(audio),flush=True)
                         if videos:
                             mp4_passed=True
