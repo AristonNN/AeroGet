@@ -25,7 +25,7 @@ _VIDEO_REQUEST_ID = re.compile(r"[a-f0-9]{32}")
 
 def api_config_path() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home())
-    return Path(base) / "myidm-v101-edge-mp4-preview" / "api.json"
+    return Path(base) / "myidm-v101-player-float-preview" / "api.json"
 
 
 def load_or_create_api_config() -> dict:

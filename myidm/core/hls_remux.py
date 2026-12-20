@@ -109,6 +109,7 @@ class Audio:
     samples: int
     first: float
     end: float
+    frame_samples: int
 
 
 @dataclass(frozen=True)
@@ -127,15 +128,16 @@ class Frames:
         return max(self.last + self.delta, self.audio.end) - min(self.first, self.audio.first)
 
 
-async def _probe(exe, root, filename, video_breaks=frozenset(), audio_breaks=frozenset(), *, input_format="mpegts"):
+async def _probe(exe, root, filename, video_breaks=frozenset(), audio_breaks=frozenset(), *, input_format="mpegts", allow_terminal_silence=False):
     streams, config, aconf = [], None, None
     n, t0, prev, delta = 0, 0.0, None, None
     an, asamples, astart, aend = 0, 0, 0.0, None
+    expected_aac_samples = 1024
     reading_input = True
 
     def line(text):
         nonlocal config, n, t0, prev, delta, reading_input
-        nonlocal aconf, an, asamples, astart, aend
+        nonlocal aconf, an, asamples, astart, aend, expected_aac_samples
         if text.startswith(("Output #", "Stream mapping:")):
             reading_input = False
         if reading_input and (entry := _HEADER.match(text)):
@@ -149,6 +151,8 @@ async def _probe(exe, root, filename, video_breaks=frozenset(), audio_breaks=fro
                     or sum(x.startswith("Video:") for x in streams) > 1
                     or sum(x.startswith("Audio:") for x in streams) > 1):
                 raise RemuxError("重封装只支持单路 H.264 视频及可选单路 AAC 音频。")
+            if stream.startswith("Audio: aac (HE-AAC)"):
+                expected_aac_samples = 2048
             if stream.startswith("Video:"):
                 size = _HEADER_SIZE.search(stream)
                 if not size or int(size[1]) > 4096 or int(size[2]) > 2160:
@@ -158,7 +162,7 @@ async def _probe(exe, root, filename, video_breaks=frozenset(), audio_breaks=fro
             fmt, channels, layout, rate, samples = entry[3], int(entry[4]), entry[5], int(entry[6]), int(entry[7])
             key = fmt, channels, layout, rate
             if (ix != an or channels not in (1, 2) or rate not in (44100, 48000)
-                    or not (1 <= samples <= 1024 if input_format == "mov" else samples == 1024) or not math.isfinite(pts) or not 0 <= pts <= MAX_SECONDS
+                    or not (1 <= samples <= expected_aac_samples if input_format == "mov" else samples == expected_aac_samples) or not math.isfinite(pts) or not 0 <= pts <= MAX_SECONDS
                     or (aconf and aconf != key)):
                 raise RemuxError("AAC 音频参数中途改变或不受支持。")
             if aend is None:
@@ -213,9 +217,13 @@ async def _probe(exe, root, filename, video_breaks=frozenset(), audio_breaks=fro
     if any(x.startswith("Audio:") for x in streams):
         if aconf is None or aend is None or not asamples:
             raise RemuxError("已声明 AAC 音频但无法验证完整音轨。")
-        if abs(astart - t0) > 0.080 or abs(aend - (prev + delta)) > 0.080:
+        end_gap = (prev + delta) - aend
+        # A continuous source may legitimately end narration/music slightly
+        # before the last video frame. Never invent audio or shift the track.
+        max_silence = 0.5 if allow_terminal_silence else 0.080
+        if abs(astart - t0) > 0.080 or not -0.080 <= end_gap <= max_silence:
             raise RemuxError("音频和视频时长无法安全同步。")
-        audio = Audio(aconf, asamples, astart, aend)
+        audio = Audio(aconf, asamples, astart, aend, expected_aac_samples)
     elif asamples:
         raise RemuxError("视频中途出现未知音轨。")
     return Frames((tuple(streams), config, aconf), n, t0, prev, delta, audio)
@@ -287,8 +295,9 @@ async def verified_mp4(remuxer: Remuxer, source: Path, target: Path, *, before=N
         raise RemuxError("MP4 输出仅允许写入独立暂存文件。")
     exe = await asyncio.to_thread(remuxer.checked_exe)
     root = target.parent
+    continuous = before is None
     if before is None:
-        before = await _probe(exe, root, source.name)
+        before = await _probe(exe, root, source.name, allow_terminal_silence=True)
     def check(line):
         if "non-monoton" in line.lower():
             raise RemuxError("MP4 时间戳未通过检查。")
@@ -302,11 +311,16 @@ async def verified_mp4(remuxer: Remuxer, source: Path, target: Path, *, before=N
     with target.open("rb") as result:
         if result.read(8)[4:] != b"ftyp":
             raise RemuxError("输出不是 MP4 容器。")
-    after = await _probe(exe, root, target.name, video_breaks, audio_breaks, input_format="mov")
+    after = await _probe(exe, root, target.name, video_breaks, audio_breaks, input_format="mov",
+                         allow_terminal_silence=continuous)
     if (before.count != after.count or before.signature[1:] != after.signature[1:]
             or abs(before.duration - after.duration) > 0.081
             or bool(before.audio) != bool(after.audio)
-            or (before.audio and after.audio and abs(before.audio.samples - after.audio.samples) > 1024)):
+            or (before.audio and after.audio and
+                (before.audio.frame_samples != after.audio.frame_samples
+                 or abs(before.audio.samples - after.audio.samples) > before.audio.frame_samples
+                 or abs((before.audio.first - before.first) - (after.audio.first - after.first)) > 0.050
+                 or abs((before.audio.end - before.last) - (after.audio.end - after.last)) > 0.055))):
         raise RemuxError("MP4 帧数、音轨或时长与下载内容不一致。")
 
 

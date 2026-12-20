@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "AeroGet 视频一键 MP4（独立联调预览）",
-  "version": "1.1.8",
-  "description": "仅在配对桌面支持时，一键保存有权下载的未加密 MP4 直链或 HLS 点播；保留正常下载。",
+  "name": "AeroGet 播放器旁下载（独立候选）",
+  "version": "1.1.10",
+  "description": "在播放受支持的未加密视频时显示下载按钮，点击才提交 MP4。",
   "permissions": [
     "contextMenus",
     "storage",
@@ -36,5 +36,30 @@
   "options_ui": {
     "page": "options.html",
     "open_in_tab": true
-  }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "all_frames": false,
+      "run_at": "document_idle",
+      "world": "MAIN",
+      "js": [
+        "player-hls-adapter.js"
+      ]
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "all_frames": false,
+      "run_at": "document_idle",
+      "js": [
+        "player-float.js"
+      ]
+    }
+  ]
 }

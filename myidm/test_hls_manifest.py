@@ -55,6 +55,15 @@ other.m3u8
             "https://media.example.test/a/b/other.m3u8",
         ))
 
+    def test_legacy_name_does_not_select_a_url_or_allow_protection(self):
+        template = '#EXTM3U\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=128,{}\nstream.m3u8\n'
+        result = parse_hls(template.format('NAME="720p Main"').encode(), BASE)
+        self.assertEqual(result.variants, ("https://media.example.test/a/b/stream.m3u8",))
+        for attr in ('NAME=720', 'NAME="https://private.test"', 'NAME="720",HDCP-LEVEL=TYPE-0',
+                     'NAME="720",AUDIO="other"', 'NAME="720",X-UNKNOWN=1'):
+            with self.subTest(attr=attr), self.assertRaises(ManifestError):
+                parse_hls(template.format(attr).encode(), BASE)
+
     def test_legacy_program_id_does_not_loosen_security_checks(self):
         for suffix in ('PROGRAM-ID="1"', 'PROGRAM-ID=-1', 'PROGRAM-ID=1.0',
                        'PROGRAM-ID=1,PROGRAM-ID=2', 'PROGRAM-ID=https://key.example.test',

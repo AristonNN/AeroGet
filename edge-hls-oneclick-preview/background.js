@@ -91,4 +91,13 @@ async function handleContextDownload(info) {
 }
 chrome.contextMenus.onClicked.addListener(handleContextDownload);
 
+// Contents do not need access to pairing credentials or ordinary-download rules.
+chrome.storage.local.setAccessLevel({accessLevel:"TRUSTED_CONTEXTS"}).catch(()=>{});
+chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
+  if (msg?.type!=="aeroget-player-setting" || sender.id!==chrome.runtime.id ||
+      sender.frameId!==0 || !/^https?:\/\//i.test(sender.url||"")) return;
+  chrome.storage.local.get({playerFloatEnabled:true}).then(
+    cfg=>reply({enabled:cfg.playerFloatEnabled!==false}),()=>reply({enabled:false}));
+  return true;
+});
 importScripts("rules.js","handoff.js","video-worker.js");

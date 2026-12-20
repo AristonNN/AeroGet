@@ -4,8 +4,9 @@ const $port=byId("port"),$token=byId("token"),$status=byId("status"),$save=byId(
 function status(text,color="#9aa3b2"){$status.textContent=text;$status.style.color=color;}
 function formEdited(){status("输入已变化，尚未验证。点「验证并保存配对」应用新配对。");}
 async function load(){
-  const stored=await chrome.storage.local.get({...PAIR_DEFAULTS,...AUTO_DEFAULTS});
+  const stored=await chrome.storage.local.get({...PAIR_DEFAULTS,...AUTO_DEFAULTS,playerFloatEnabled:true});
   byId("autoEnabled").checked=stored.autoEnabled===true;
+  byId("playerFloatEnabled").checked=stored.playerFloatEnabled!==false;
   for(const key of ["autoTypes","autoMin","autoSites","autoExclude"])byId(key).value=stored[key];
   const port=Number(stored.port);
   $port.value=Number.isInteger(port)&&port>=1&&port<=65535?String(port):"";
@@ -15,11 +16,11 @@ async function load(){
   else status("已填的端口和 Token 尚未验证；请与桌面端核对后，点「验证并保存配对」。");
 }
 function readForm(){
-  if(!$port.value.trim())throw new Error("请填写 Maker 1.0.1「浏览器扩展」状态行的实际端口。只粘贴 Token 还不能配对。");
+  if(!$port.value.trim())throw new Error("请填写独立候选桌面「浏览器扩展」状态行的实际端口。只粘贴 Token 还不能配对。");
   const port=Number($port.value);
   if(!Number.isInteger(port)||port<1||port>65535)throw new Error("端口必须是 1–65535 的整数。");
   const token=$token.value.trim();
-  if(!token)throw new Error("请从正在运行的 Maker 1.0.1 的「浏览器扩展」复制 Token，并粘贴这里。");
+  if(!token)throw new Error("请从正在运行的候选桌面「浏览器扩展」复制 Token，并粘贴这里。");
   return {port,token};
 }
 async function verify(save){
@@ -54,4 +55,11 @@ $test.addEventListener("click",()=>verify(false));
 $port.addEventListener("input",formEdited);
 $token.addEventListener("input",formEdited);
 byId("saveRules").addEventListener("click",saveRules);
+byId("playerFloatEnabled").addEventListener("change",async event=>{
+  const enabled=event.target.checked;
+  await chrome.storage.local.set({playerFloatEnabled:enabled});
+  const tabs=await chrome.tabs.query({});
+  await Promise.allSettled(tabs.map(tab=> Number.isInteger(tab.id)
+    ? chrome.tabs.sendMessage(tab.id,{type:"aeroget-player-setting-update",enabled}) : null));
+});
 load();

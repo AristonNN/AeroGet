@@ -33,7 +33,7 @@ class Manifest:
 # Metadata which cannot change the storage format or introduce a second URL.
 _VARIANT_ATTRS = {
     "BANDWIDTH", "AVERAGE-BANDWIDTH", "RESOLUTION", "CODECS",
-    "FRAME-RATE", "VIDEO-RANGE", "HDCP-LEVEL", "CLOSED-CAPTIONS", "PROGRAM-ID",
+    "FRAME-RATE", "VIDEO-RANGE", "HDCP-LEVEL", "CLOSED-CAPTIONS", "PROGRAM-ID", "NAME",
 }
 _REJECT = {
     "#EXT-X-KEY": "仅支持未加密点播，密钥、DRM 和鉴权不受支持。",
@@ -159,6 +159,8 @@ def _attributes(text: str | None) -> dict[str, str]:
                 _fail("HLS 引号不完整。")
             val, pos = text[pos + 1:end], end + 1
         else:
+            if key == "NAME":
+                _fail("HLS NAME 只接受引号包围的标签。")
             end = text.find(",", pos)
             if end < 0:
                 end = len(text)
@@ -189,6 +191,10 @@ def _quality(raw: str | None) -> tuple[int, int]:
     # informational metadata: never use it to pick a rendition or URL.
     if "PROGRAM-ID" in attrs:
         _digits(attrs["PROGRAM-ID"], allow_zero=True)
+    # Some public masters supply a legacy human-readable rendition label.
+    # Never resolve it as a URL or let it select content/disable media checks.
+    if "NAME" in attrs and not re.fullmatch(r"[A-Za-z0-9 _-]{1,64}", attrs["NAME"]):
+        _fail("HLS NAME 标签格式不受支持。")
     bandwidth = _digits(attrs.get("BANDWIDTH"))
     if "AVERAGE-BANDWIDTH" in attrs:
         _digits(attrs["AVERAGE-BANDWIDTH"])
