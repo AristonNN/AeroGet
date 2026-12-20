@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "AeroGet HLS 一键下载（独立联调预览）",
-  "version": "1.1.7",
-  "description": "仅在配对桌面声明支持时，提交明确授权的 HLS 视频任务；保留正常文件下载。",
+  "name": "AeroGet 视频一键 MP4（独立联调预览）",
+  "version": "1.1.8",
+  "description": "仅在配对桌面支持时，一键保存有权下载的未加密 MP4 直链或 HLS 点播；保留正常下载。",
   "permissions": [
     "contextMenus",
     "storage",

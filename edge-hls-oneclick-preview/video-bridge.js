@@ -1,14 +1,15 @@
 (() => {
 "use strict";
+const supported = entry => entry.kind === "playlist" || (entry.kind === "video" && /\.mp4$/i.test(new URL(entry.url).pathname));
 const available = async () => {
   try { const r = await chrome.runtime.sendMessage({type:"aeroget-hls-capability"}); return r?.ready === true; }
   catch { return false; }
 };
 function add(entry, row, status, ready) {
-  if (!ready || entry.kind !== "playlist") return;
+  if (!ready || !supported(entry)) return;
   const button = document.createElement("button");
   button.textContent = "用 AeroGet 下载";
-  button.className = "aeroget-oneclick-hls";
+  button.className = entry.kind === "playlist" ? "aeroget-oneclick-hls" : "aeroget-oneclick-mp4";
   button.title = "点击即确认你有权下载此未加密视频";
   button.setAttribute("aria-description",button.title);
   const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,"0")).join("");
@@ -30,5 +31,5 @@ function add(entry, row, status, ready) {
   });
   row.append(button);
 }
-globalThis.AeroGetHlsBridge = Object.freeze({available,add});
+globalThis.AeroGetHlsBridge = Object.freeze({available,add,supported});
 })();

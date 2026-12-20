@@ -84,7 +84,7 @@ function refresh(){
       li.append(tip);
     }
     items.append(li);
-    if(entry.kind==="playlist") hlsRows.push([entry,li]);
+    if(globalThis.AeroGetHlsBridge.supported(entry)) hlsRows.push([entry,li]);
   }
   if(!host.isConnected)document.documentElement.append(host);
   if(hlsRows.length)globalThis.AeroGetHlsBridge.available().then(ready=>{

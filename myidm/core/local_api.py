@@ -18,13 +18,14 @@ from urllib.parse import urlsplit
 API_VERSION = "1.0.1"
 MAX_BODY = 16 * 1024
 VIDEO_CAPABILITY = "hls-download-v1"
+VIDEO_MP4_CAPABILITY = "clear-video-mp4-v1"
 _EXTENSION_ORIGIN = re.compile(r"(?:chrome|edge)-extension://[a-p]{32}")
 _VIDEO_REQUEST_ID = re.compile(r"[a-f0-9]{32}")
 
 
 def api_config_path() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home())
-    return Path(base) / "myidm-v101-hls-compat-preview" / "api.json"
+    return Path(base) / "myidm-v101-edge-mp4-preview" / "api.json"
 
 
 def load_or_create_api_config() -> dict:
@@ -189,7 +190,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "version": API_VERSION,
                 "handoff_protocol": 2,
                 "port": self.api.port,
-                "capabilities": [VIDEO_CAPABILITY] if self.api.on_video is not None else [],
+                "capabilities": [VIDEO_CAPABILITY, VIDEO_MP4_CAPABILITY] if self.api.on_video is not None else [],
             },
             origin,
         )
@@ -330,7 +331,7 @@ class LocalApiServer:
             parsed = urlsplit(url)
             if (parsed.scheme not in ("http", "https") or not parsed.hostname
                     or "@" in parsed.netloc or parsed.port == 0 or parsed.netloc.endswith(":")
-                    or not parsed.path.lower().endswith(".m3u8")):
+                    or not parsed.path.lower().endswith((".m3u8", ".mp4"))):
                 return 400, {"ok": False, "error": "unsupported-hls-url"}
         except ValueError:
             return 400, {"ok": False, "error": "unsupported-hls-url"}

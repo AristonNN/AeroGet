@@ -69,7 +69,7 @@ async function scanAeroActiveTab() {
         row.append(tip);
       }
       list.append(row);
-      if (item.kind === "playlist") hlsRows.push([item,row]);
+      if (globalThis.AeroGetHlsBridge.supported(item)) hlsRows.push([item,row]);
     }
     if (hlsRows.length) {
       const ready = await globalThis.AeroGetHlsBridge.available();

@@ -100,7 +100,7 @@ class VideoDialog(QDialog):
         self.url_field.setPlaceholderText("https://…/video.mp4 或 …/playlist.m3u8")
         self.url_field.setClearButtonEnabled(True)
         self.url_field.textChanged.connect(self._sync_url)
-        self.url_field.returnPressed.connect(self._start)
+        self.url_field.returnPressed.connect(lambda: self._start())
         box.addWidget(self.url_field)
         self.consent = QCheckBox("我确认有权下载这段内容；仅处理未加密、无 DRM 的 HLS。")
         self.consent.setVisible(False)
@@ -124,7 +124,7 @@ class VideoDialog(QDialog):
         self.start_button = QPushButton("开始")
         self.start_button.setObjectName("primary")
         self.start_button.setDefault(True)
-        self.start_button.clicked.connect(self._start)
+        self.start_button.clicked.connect(lambda: self._start())
         row.addWidget(self.start_button)
         self.close_button = QPushButton("关闭")
         self.close_button.clicked.connect(self.reject)
@@ -160,7 +160,7 @@ class VideoDialog(QDialog):
         self.stop_button.setVisible(busy)
         self.stop_button.setEnabled(busy)
 
-    def _start(self):
+    def _start(self, *, from_extension=False):
         if self.running:
             return
         try:
@@ -168,7 +168,7 @@ class VideoDialog(QDialog):
         except ValueError as exc:
             self.status_line.setText(str(exc))
             return
-        if suffix != ".m3u8":
+        if suffix != ".m3u8" and not from_extension:
             self.accept()
             self.direct_requested.emit(url)
             return
@@ -177,14 +177,19 @@ class VideoDialog(QDialog):
             self.consent.setFocus()
             return
         try:
-            dest, proxy = self._destination_for(url)
+            dest, proxy = self._destination_for(url, ".mp4") if from_extension else self._destination_for(url)
             download = self._downloader
             if download is None:
                 from functools import partial
-                from .core.hls_download import download_hls
+                from .core.hls_download import download_hls, download_clear_mp4
                 from .core.hls_remux import Remuxer
                 remux = Remuxer.from_environment()
-                download = partial(download_hls, local_remux=remux) if remux is not None else download_hls
+                if from_extension and remux is None:
+                    raise ValueError("一键保存 MP4 需要经校验的本机 FFmpeg。")
+                if from_extension and suffix == ".mp4":
+                    download = partial(download_clear_mp4, local_remux=remux)
+                else:
+                    download = partial(download_hls, local_remux=remux) if remux is not None else download_hls
         except ImportError:
             self.status_line.setText("HLS 下载组件未就绪。未发起网络请求。")
             return

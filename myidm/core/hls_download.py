@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from . import net, proxy as routes
 from .hls_manifest import MAX_MANIFEST_BYTES, MAX_SEGMENTS, MAX_URL, Manifest, ManifestError, parse_hls
-from .hls_remux import RemuxError, Remuxer, remux_local
+from .hls_remux import MAX_BYTES, RemuxError, Remuxer, remux_local, verified_mp4, check_clear_mp4
 
 MAX_MANIFEST_REQUESTS = 4
 MAX_SEGMENT_BYTES = 64 * 1024 * 1024
@@ -231,7 +231,7 @@ async def _remux_download(plan, route, dest, local_remux, on_progress):
                 fd.flush()
                 os.fsync(fd.fileno())
         route.check()
-        path = await remux_local(local_remux, root, tuple(epochs))
+        path = await remux_local(local_remux, root, tuple(epochs), to_mp4=dest.suffix.lower() == ".mp4")
         route.check()
         with path.open("r+b") as ready:
             os.fsync(ready.fileno())
@@ -242,10 +242,15 @@ async def download_hls(
     url: str, dest: Path, *, proxy=None, on_progress: Progress | None = None,
     local_remux: Remuxer | None = None
 ) -> Path:
-    """Download publicly accessible HLS VOD and publish a .ts file on success."""
+    """Download clear HLS VOD; produce real MP4 only with explicitly configured offline FFmpeg."""
     dest = Path(dest)
-    if dest.suffix.lower() != ".ts":
-        raise HLSDownloadError("HLS 下载输出必须使用 .ts 文件名")
+    fmt = dest.suffix.lower()
+    if fmt not in (".ts", ".mp4"):
+        raise HLSDownloadError("HLS 输出必须使用 .ts 或 .mp4")
+    if fmt == ".mp4":
+        if not isinstance(local_remux, Remuxer):
+            raise HLSDownloadError("输出 MP4 需要经校验的本机 FFmpeg。")
+        await asyncio.to_thread(local_remux.checked_exe)
     _parts(url)
     base = proxy if isinstance(proxy, routes.Route) else routes.Route(proxy)
     route = _CheckedRoute(base, url)
@@ -283,8 +288,51 @@ async def download_hls(
                 route.check()
                 file.flush()
                 os.fsync(file.fileno())
+            if fmt == ".mp4":
+                try:
+                    with tempfile.TemporaryDirectory(prefix=".aeroget-hls-mp4-", dir=dest.parent) as temp_dir:
+                        root = Path(temp_dir)
+                        staged = root / "clear.ts"
+                        os.replace(temp, staged)
+                        path = root / "result.mp4"
+                        await verified_mp4(local_remux, staged, path)
+                        route.check()
+                        with path.open("r+b") as ready:
+                            os.fsync(ready.fileno())
+                        return _publish(path, dest)
+                except RemuxError as exc:
+                    raise HLSDownloadError(str(exc)) from exc
         # Commit without an await; cancellation cannot split finalization.
         return _publish(temp, dest)
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
+
+
+async def download_clear_mp4(url: str, dest: Path, *, proxy=None, on_progress=None, local_remux=None) -> Path:
+    """Fetch clear MP4 without browser credentials and publish only after format/decoding validation."""
+    dest = Path(dest)
+    if dest.suffix.lower() != ".mp4" or not isinstance(local_remux, Remuxer):
+        raise HLSDownloadError("直链 MP4 下载需要经校验的本机 FFmpeg。")
+    if not _parts(url).path.lower().endswith(".mp4"):
+        raise HLSDownloadError("仅接受公开 MP4 直链。")
+    await asyncio.to_thread(local_remux.checked_exe)
+    base = proxy if isinstance(proxy, routes.Route) else routes.Route(proxy)
+    route = _CheckedRoute(base, url)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".aeroget-direct-mp4-", dir=dest.parent) as temp_dir:
+        target = Path(temp_dir) / "video.mp4"
+        async with asyncio.timeout(DOWNLOAD_TIMEOUT):
+            async with _response(url, route, limit=MAX_BYTES, timeout=DOWNLOAD_TIMEOUT, complete=True) as (_, stream):
+                with target.open("xb") as fd:
+                    async for chunk in stream:
+                        if fd.write(chunk) != len(chunk):
+                            raise HLSDownloadError("MP4 写入不完整。")
+                    fd.flush()
+                    os.fsync(fd.fileno())
+            try:
+                await check_clear_mp4(local_remux, target)
+            except RemuxError as exc:
+                raise HLSDownloadError(str(exc)) from exc
+            route.check()
+        return _publish(target, dest)

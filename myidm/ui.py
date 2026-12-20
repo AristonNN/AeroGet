@@ -1373,11 +1373,11 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.e_url.setText(url)
         self.do_add()  # Existing naming, file categories, proxy, queue and recovery.
 
-    def _video_destination(self, url):
+    def _video_destination(self, url, suffix=".ts"):
         proxy = self.selected_proxy()
         base = Path(self.e_dir.text().strip() or str(self.download_dir))
         source_name = safe_filename(unquote(urlsplit(url).path.rsplit("/", 1)[-1]) or "video.m3u8")
-        name = safe_filename(Path(source_name).stem + ".ts")
+        name = safe_filename(Path(source_name).stem + suffix)
         if self.cb_cat.isChecked():
             base = base / _category(name)
         return self._unique_for_items(base / name), proxy
@@ -1484,7 +1484,7 @@ class MainWindow(RecoveryControls, QMainWindow):
             # The one-click button explicitly confirms permission; it does not forward
             # browser credentials. Use the same parser, proxy and cleanup as manual HLS.
             dlg.consent.setChecked(True)
-            dlg._start()
+            dlg._start(from_extension=True)
             if dlg.running:
                 fut.set_result((202, {"accepted": True}))
             else:

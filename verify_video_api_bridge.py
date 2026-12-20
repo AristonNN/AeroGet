@@ -33,7 +33,7 @@ class TestVideoAPI(unittest.TestCase):
             return resp.status,json.loads(resp.read())
         finally:conn.close()
     def test_legacy_routes_and_capability_are_independent(self):
-        self.assertEqual(self.request("/ping")[1]["capabilities"],["hls-download-v1"])
+        self.assertEqual(self.request("/ping")[1]["capabilities"],["hls-download-v1","clear-video-mp4-v1"])
         self.assertEqual(self.request("/add",{"url":"https://example.test/file.zip"})[0],200)
         self.assertEqual(len(self.files),1)
         self.server.on_video=None
@@ -46,11 +46,17 @@ class TestVideoAPI(unittest.TestCase):
         for origin in ("https://example.test","chrome-extension://short",None):
             self.assertEqual(self.request("/video/add",body,origin=origin)[0],403)
         self.assertEqual(self.request("/video/add",{**body,"authorized":False})[0],403)
-        for url in ("file:///x.m3u8",URL+"?token=secret",URL+"#fragment","https://u:p@example.test/a.m3u8","https://example.test/a.mp4"):
+        for url in ("file:///x.m3u8",URL+"?token=secret",URL+"#fragment","https://u:p@example.test/a.m3u8","https://example.test/a.webm","https://example.test/a.mp4?token=test"):
             self.assertEqual(self.request("/video/add",{**body,"url":url})[0],400)
         for field in ("cookie","referer","authorization","page_url","user_agent","_operation"):
             self.assertEqual(self.request("/video/add",{**body,field:"must-not-forward"})[0],400)
         self.assertFalse(self.calls)
+        self.assertFalse(self.files)
+    def test_direct_mp4_routes_only_to_the_video_handler(self):
+        url = "https://example.test/a.mp4"
+        body={"url":url,"request_id":"c"*32,"authorized":True}
+        self.assertEqual(self.request("/video/add",body)[0],202)
+        self.assertEqual(self.calls,[(url,"c"*32)])
         self.assertFalse(self.files)
     def test_success_retry_conflict_and_queue_failures(self):
         body={"url":URL,"request_id":"a"*32,"authorized":True}

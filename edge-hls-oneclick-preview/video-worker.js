@@ -1,6 +1,6 @@
 (() => {
 "use strict";
-const CAP = "hls-download-v1";
+const CAP = "clear-video-mp4-v1";
 async function connection(){
   const cfg = await getConfig();
   if (!cfg.verified || !Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535 || !cfg.token)
@@ -14,7 +14,7 @@ async function connection(){
     if (!ping.ok || data?.ok !== true || data.name !== "AeroGet" || Number(data.port) !== cfg.port)
       return {text:"该端口没有返回有效的 AeroGet 服务；没有提交下载。"};
     if (!Array.isArray(data.capabilities) || !data.capabilities.includes(CAP))
-      return {text:"当前桌面端不支持一键 HLS。可复制视频入口，不会退到普通下载。"};
+      return {text:"当前桌面端不支持一键保存 MP4。此处不会退到普通下载。"};
     return {ready:true,endpoint,hdr};
   } catch { return {text:"未连接到 AeroGet；没有提交下载。"}; }
 }
@@ -23,13 +23,13 @@ function validSource(value) {
   try {
     const url = new URL(value);
     return /^(http|https):$/.test(url.protocol) && !url.username && !url.password &&
-      /\.m3u8$/i.test(url.pathname);
+      /\.(?:m3u8|mp4)$/i.test(url.pathname);
   } catch { return false; }
 }
 async function handle(message){
   if (message.type === "aeroget-hls-submit" &&
       (message.authorized !== true || !/^[a-f0-9]{32}$/.test(message.request_id) || !validSource(message.url)))
-    return {text:"仅提交明确授权的 HLS 播放列表；没有提交下载。"};
+    return {text:"仅提交明确授权的 MP4 直链或 HLS 播放列表；没有提交下载。"};
   const conn = await connection();
   if (!conn.ready || message.type === "aeroget-hls-capability")
     return {ready:conn.ready===true,text:conn.text};
