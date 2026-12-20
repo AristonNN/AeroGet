@@ -5,9 +5,11 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Optional
@@ -15,11 +17,14 @@ from urllib.parse import urlsplit
 
 API_VERSION = "1.0.1"
 MAX_BODY = 16 * 1024
+VIDEO_CAPABILITY = "hls-download-v1"
+_EXTENSION_ORIGIN = re.compile(r"(?:chrome|edge)-extension://[a-p]{32}")
+_VIDEO_REQUEST_ID = re.compile(r"[a-f0-9]{32}")
 
 
 def api_config_path() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home())
-    return Path(base) / "myidm-v101-independent" / "api.json"
+    return Path(base) / "myidm-v101-hls-compat-preview" / "api.json"
 
 
 def load_or_create_api_config() -> dict:
@@ -184,6 +189,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "version": API_VERSION,
                 "handoff_protocol": 2,
                 "port": self.api.port,
+                "capabilities": [VIDEO_CAPABILITY] if self.api.on_video is not None else [],
             },
             origin,
         )
@@ -196,9 +202,19 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._check_token(origin):
             return
         path = urlsplit(self.path).path
-        if path not in ("/add", "/batch", "/handoff/prepare", "/handoff/discard", "/handoff/start", "/handoff/stage", "/handoff/status"):
+        if path not in ("/add", "/batch", "/handoff/prepare", "/handoff/discard", "/handoff/start", "/handoff/stage", "/handoff/status", "/video/add"):
             self._send_json(404, {"ok": False, "error": "not found"}, origin)
             return
+        if path == "/video/add":
+            if self.api.on_video is None:
+                self._send_json(404, {"ok": False, "error": "video-unavailable"}, origin)
+                return
+            if origin is None or _EXTENSION_ORIGIN.fullmatch(origin) is None:
+                self._send_json(403, {"ok": False, "error": "extension-origin-required"}, origin)
+                return
+            if self.headers.get_content_type().lower() != "application/json" or self.headers.get("Transfer-Encoding"):
+                self._send_json(415, {"ok": False, "error": "json-required"}, origin)
+                return
         try:
             length = int(self.headers.get("Content-Length", "0") or "0")
         except Exception:  # noqa: BLE001
@@ -215,6 +231,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if not isinstance(payload, dict):
             self._send_json(400, {"ok": False, "error": "json object required"}, origin)
+            return
+        if path == "/video/add":
+            status, result = self.api.accept_video(payload)
+            self._send_json(status, result, origin)
             return
         payload.pop("_operation", None)
         if path.startswith("/handoff/"):
@@ -277,14 +297,69 @@ class LocalApiServer:
         port: int,
         on_add: Callable[[dict], dict],
         logger: Optional[Callable[[str], None]] = None,
+        *,
+        on_video: Callable[[str, str], tuple[int, dict]] | None = None,
     ) -> None:
         self.token = token
         self.preferred_port = int(port)
         self.on_add = on_add
+        self.on_video = on_video
+        self._video_lock = threading.Lock()
+        self._video_receipts: OrderedDict[str, str] = OrderedDict()
         self.logger = logger or (lambda _msg: None)
         self.httpd: Optional[_Server] = None
         self.thread: Optional[threading.Thread] = None
         self.port: Optional[int] = None
+
+    def accept_video(self, payload: dict) -> tuple[int, dict]:
+        # This input can only request an explicitly authorized HLS playlist.
+        # It cannot forward browser cookies, Referer, user agent, or arbitrary headers.
+        allowed = {"url", "authorized", "request_id"}
+        if payload.get("authorized") is not True:
+            return 403, {"ok": False, "error": "authorization-required"}
+        if set(payload) != allowed:
+            return 400, {"ok": False, "error": "unexpected-fields"}
+        request_id, url = payload.get("request_id"), payload.get("url")
+        if not isinstance(request_id, str) or _VIDEO_REQUEST_ID.fullmatch(request_id) is None:
+            return 400, {"ok": False, "error": "bad-request-id"}
+        if (not isinstance(url, str) or not 1 <= len(url) <= 4096 or not url.isascii()
+                or any(ord(ch) < 33 or ord(ch) == 127 for ch in url)
+                or any(ch in url for ch in ("?", "#", chr(92)))):
+            return 400, {"ok": False, "error": "unsupported-hls-url"}
+        try:
+            parsed = urlsplit(url)
+            if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                    or "@" in parsed.netloc or parsed.port == 0 or parsed.netloc.endswith(":")
+                    or not parsed.path.lower().endswith(".m3u8")):
+                return 400, {"ok": False, "error": "unsupported-hls-url"}
+        except ValueError:
+            return 400, {"ok": False, "error": "unsupported-hls-url"}
+        if not self._video_lock.acquire(timeout=0.15):
+            return 409, {"ok": False, "error": "video-busy"}
+        try:
+            prior = self._video_receipts.get(request_id)
+            if prior is not None:
+                if prior != url:
+                    return 409, {"ok": False, "error": "id-conflict"}
+                return 202, {"ok": True, "accepted": True, "duplicate": True, "request_id": request_id}
+            if self.on_video is None:
+                return 404, {"ok": False, "error": "video-unavailable"}
+            try:
+                status, result = self.on_video(url, request_id)
+            except Exception:
+                return 500, {"ok": False, "error": "video-queue-failed"}
+            if status != 202 or result.get("accepted") is not True:
+                errors = {"video-busy", "desktop-closing", "video-queue-failed", "video-queue-timeout"}
+                error = result.get("error")
+                return (status if status in (409, 500, 503, 504) else 500,
+                        {"ok": False, "error": error if error in errors else "video-queue-failed"})
+            self._video_receipts[request_id] = url
+            self._video_receipts.move_to_end(request_id)
+            if len(self._video_receipts) > 64:
+                self._video_receipts.popitem(last=False)
+            return 202, {"ok": True, "accepted": True, "duplicate": False, "request_id": request_id}
+        finally:
+            self._video_lock.release()
 
     def start(self) -> int:
         if self.httpd is not None:

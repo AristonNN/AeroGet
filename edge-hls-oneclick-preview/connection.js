@@ -21,5 +21,8 @@ async function probeAeroConnection(port, token) {
   if (!response.ok || data?.ok !== true || data.name !== "AeroGet" || data.version !== "1.0.1" || Number(data.port) !== port) {
     return {ok:false,text:"端口有响应，但没有收到匹配的 Maker 1.0.1 回执（HTTP " + response.status + "）。请核对端口是否属于 AeroGet。"};
   }
+  if (Array.isArray(data.capabilities) && data.capabilities.includes("hls-download-v1")) {
+    return {ok:true,text:"连接成功（端口 " + port + "）。此独立桌面预览支持一键提交 HLS；最终结果在 AeroGet 视频窗口查看。"};
+  }
   return {ok:true,text:"连接成功（端口 " + port + "）。" + "普通下载可联动。Maker 1.0.1 不提供一键视频接口；视频入口请复制到桌面端的「手动视频」。"};
 }

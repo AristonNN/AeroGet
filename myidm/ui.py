@@ -153,6 +153,7 @@ class Bridge(QObject):
     phase = Signal(object, str)
     log = Signal(str)
     external_added = Signal(object, object)  # payload, Future
+    video_requested = Signal(str, object)  # HLS URL, Future
     handoff_preflight = Signal(object, object)  # request, failure
 
 
@@ -184,7 +185,7 @@ class Runner(QThread):
 class MainWindow(RecoveryControls, QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AeroGet · 下载管理器 v1.0.1")
+        self.setWindowTitle("AeroGet · HLS 联调预览 v1.0.1")
         self.setWindowIcon(QIcon(str(_ICON_PATH)))
         self._screen_hooked = False
         self._fit_available_screen(self.screen(), initial=True)
@@ -215,6 +216,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.statusBar().hide()
         self.bridge.handoff_preflight.connect(self._on_handoff_preflight, Qt.QueuedConnection)
         self.bridge.external_added.connect(self._on_external_add)
+        self.bridge.video_requested.connect(self._on_video_request, Qt.QueuedConnection)
         self.e_dir.setText(str(self.download_dir))
         self._load_queue()
         self._pulse = QTimer(self)
@@ -229,6 +231,7 @@ class MainWindow(RecoveryControls, QMainWindow):
             token=self.api_token,
             port=int(self.api_config.get("port", 0)),
             on_add=self._external_add,
+            on_video=self._external_video,
             logger=lambda msg: self.bridge.log.emit(msg),
         )
         try:
@@ -382,7 +385,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         left.addSpacing(10)
         foot = QHBoxLayout()
         foot.setContentsMargins(11, 0, 10, 0)
-        foot.addWidget(self._label("v1.0.1", "version"))
+        foot.addWidget(self._label("v1.0.1 HLS 预览", "version"))
         foot.addStretch()
         self.btn_theme = self._btn("", "sun", self.toggle_theme, tip="切换主题")
         foot.addWidget(self.btn_theme)
@@ -1448,6 +1451,47 @@ class MainWindow(RecoveryControls, QMainWindow):
                 return {"ok": False, "error": "handoff preflight timed out", "status_code": 408}
         self.bridge.external_added.emit(payload, fut)
         return fut.result(timeout=10)
+
+    def _external_video(self, url: str, request_id: str) -> tuple[int, dict]:
+        # The HTTP thread never touches Qt widgets or performs network downloads.
+        if self._closing:
+            return 503, {"error": "desktop-closing"}
+        fut: Future = Future()
+        self.bridge.video_requested.emit(url, fut)
+        try:
+            return fut.result(timeout=2)
+        except TimeoutError:
+            if fut.cancel():
+                return 504, {"error": "video-queue-timeout"}
+            # Running on the GUI thread already; a result can still arrive after a slow wake.
+            try:
+                return fut.result(timeout=0.5)
+            except TimeoutError:
+                return 504, {"error": "video-queue-timeout"}
+
+    def _on_video_request(self, url, fut: Future) -> None:
+        if not fut.set_running_or_notify_cancel():
+            return
+        if self._closing:
+            fut.set_result((503, {"error": "desktop-closing"}))
+            return
+        if self.video_dialog is not None and self.video_dialog.running:
+            fut.set_result((409, {"error": "video-busy"}))
+            return
+        try:
+            dlg = self.open_video()
+            dlg.url_field.setText(url)
+            # The one-click button explicitly confirms permission; it does not forward
+            # browser credentials. Use the same parser, proxy and cleanup as manual HLS.
+            dlg.consent.setChecked(True)
+            dlg._start()
+            if dlg.running:
+                fut.set_result((202, {"accepted": True}))
+            else:
+                dlg.consent.setChecked(False)
+                fut.set_result((500, {"error": "video-queue-failed"}))
+        except Exception:
+            fut.set_result((500, {"error": "video-queue-failed"}))
 
     def _on_handoff_preflight(self, request, failure) -> None:
         self.handoff_gate.finish(request, failure)

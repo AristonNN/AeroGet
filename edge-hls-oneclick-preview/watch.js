@@ -65,6 +65,7 @@ function refresh(){
   const hlsCount = found.filter(item => item.kind === "playlist").length;
   status.textContent = "AeroGet 找到 " + found.length + " 个候选" + (hlsCount ? "，其中 " + hlsCount + " 个是 HLS 视频流（已识别，未检查是否可下载）" : "") + "。";
   items.replaceChildren();
+  const hlsRows = [];
   for(const entry of found){
     const li=document.createElement("li");
     const u=new URL(entry.url);
@@ -83,8 +84,13 @@ function refresh(){
       li.append(tip);
     }
     items.append(li);
+    if(entry.kind==="playlist") hlsRows.push([entry,li]);
   }
   if(!host.isConnected)document.documentElement.append(host);
+  if(hlsRows.length)globalThis.AeroGetHlsBridge.available().then(ready=>{
+    for(const [entry,li] of hlsRows)
+      if(li.isConnected)globalThis.AeroGetHlsBridge.add(entry,li,status,ready);
+  });
 }
 function schedule(){if(!job&&!stopped)job=setTimeout(refresh,180);}
 const dom=new MutationObserver(schedule);dom.observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:["href","src","download"]});

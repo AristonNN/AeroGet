@@ -6,7 +6,7 @@ const PREFIX = "aeroget.pending.";
 const RETRY = "aeroget.retry";
 
 async function postHandoff(cfg, action, ticket, url, metadata) {
-  if (!cfg.token || !Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535) throw new Error("未连接桌面端");
+  if (!cfg.token) throw new Error("未连接桌面端");
   const response = await fetch("http://127.0.0.1:" + cfg.port + "/handoff/" + action, {
     method: "POST", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(3500),
     headers: {"Content-Type": "application/json", "X-AeroGet-Token": cfg.token},
@@ -78,7 +78,7 @@ async function takeOver(created) {
   let entry, cfg;
   try {
     const settings = await chrome.storage.local.get({...AUTO_DEFAULTS,...DEFAULTS});
-    if (settings.autoEnabled !== true || !settings.token || settings.pairingVerifiedPort !== Number(settings.port)) return;
+    if (settings.autoEnabled !== true || !settings.token) return;
     cfg = {port: Number(settings.port), token: settings.token};
     const rules = compileRules(settings);
     let item;

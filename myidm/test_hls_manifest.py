@@ -43,6 +43,44 @@ low.m3u8
                                        "https://media.example.test/a/b/low.m3u8"))
         self.assertEqual(got.segments, ())
 
+    def test_legacy_program_id_is_validated_without_changing_quality_order(self):
+        data = b'''#EXTM3U
+#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=128,RESOLUTION=1920x880
+2000k_1080/hls/index.m3u8
+#EXT-X-STREAM-INF:PROGRAM-ID=999,BANDWIDTH=8000000,RESOLUTION=1280x720
+other.m3u8
+'''
+        self.assertEqual(parse_hls(data, BASE).variants, (
+            "https://media.example.test/a/b/2000k_1080/hls/index.m3u8",
+            "https://media.example.test/a/b/other.m3u8",
+        ))
+
+    def test_legacy_program_id_does_not_loosen_security_checks(self):
+        for suffix in ('PROGRAM-ID="1"', 'PROGRAM-ID=-1', 'PROGRAM-ID=1.0',
+                       'PROGRAM-ID=1,PROGRAM-ID=2', 'PROGRAM-ID=https://key.example.test',
+                       'PROGRAM-ID=1,X-UNKNOWN=1', 'PROGRAM-ID=1,HDCP-LEVEL=TYPE-0',
+                       'PROGRAM-ID=1,AUDIO="other"'):
+            data = f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128,{suffix}\nother.m3u8\n".encode()
+            with self.subTest(suffix=suffix), self.assertRaises(ManifestError):
+                parse_hls(data, BASE)
+
+    def test_discontinuities_default_off_opt_in_groups_and_bad_boundaries(self):
+        base = ("#EXT-X-TARGETDURATION:2", "#EXTINF:1.0,", "one.ts",
+                "#EXT-X-DISCONTINUITY", "#EXTINF:2.0,", "two.ts", "#EXTINF:1.0,", "three.ts")
+        with self.assertRaises(ManifestError):
+            parse_hls(vod(*base), BASE)
+        self.assertEqual(parse_hls(vod(*base), BASE, allow_discontinuities=True).epochs,
+                         ((0, 1.0), (1, 3.0)))
+        for lines in (("#EXT-X-DISCONTINUITY", "#EXTINF:1.0,", "one.ts"),
+                      ("#EXTINF:1.0,", "one.ts", "#EXT-X-DISCONTINUITY"),
+                      ("#EXTINF:1.0,", "one.ts", "#EXT-X-DISCONTINUITY",
+                       "#EXT-X-DISCONTINUITY", "#EXTINF:1.0,", "two.ts"),
+                      ("#EXTINF:1.0,", "#EXT-X-DISCONTINUITY", "one.ts"),
+                      ("#EXTINF:1.0,", "one.ts", "#EXT-X-DISCONTINUITY:1",
+                       "#EXTINF:1.0,", "two.ts")):
+            with self.subTest(lines=lines), self.assertRaises(ManifestError):
+                parse_hls(vod(*lines), BASE, allow_discontinuities=True)
+
     def test_unsupported_media_matrix(self):
         unsupported = [
             '#EXT-X-KEY:METHOD=AES-128,URI="https://key.example.test/a"',

@@ -166,10 +166,13 @@ class HlsMediaAcceptance(unittest.IsolatedAsyncioTestCase):
     async def test_unencrypted_vod_decodes_entirely_and_in_playlist_order(self):
         # Timestamps advance normally; URI order deliberately differs from alphabetical order.
         wanted = list(self.names)
-        payload = dict(self.media, **{"/vod.m3u8": manifest(wanted)})
+        legacy_master = b"#EXTM3U\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=128,RESOLUTION=1920x880\nvod.m3u8\n"
+        payload = dict(self.media, **{"/master.m3u8": legacy_master, "/vod.m3u8": manifest(wanted)})
         with origin(payload) as (base, hits, _):
             target = self.output / "assembled.ts"
-            result = await self.run_hls(base + "/vod.m3u8", target)
+            result = await self.run_hls(base + "/master.m3u8", target)
+            self.assertIn(("GET", "/master.m3u8"), hits)
+            self.assertIn(("GET", "/vod.m3u8"), hits)
             self.assertEqual(result, target)
             self.assertCountEqual([p for verb, p in hits if verb == "GET" and p.endswith(".ts")], ["/" + n for n in wanted])
         self.assertEqual(sequence(result), EXPECTED)

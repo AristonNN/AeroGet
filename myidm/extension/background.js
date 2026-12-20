@@ -1,5 +1,5 @@
 const MENU_ID = "aeroget-download";
-const DEFAULTS = { port: null, token: "", pairingVerifiedPort: null };
+const DEFAULTS = { port: 8998, token: "" };
 
 function createMenu() {
   chrome.contextMenus.removeAll(() => {
@@ -14,9 +14,8 @@ function createMenu() {
 async function getConfig() {
   const stored = await chrome.storage.local.get(DEFAULTS);
   return {
-    port: Number(stored.port),
-    token: String(stored.token || ""),
-    verified: stored.pairingVerifiedPort === Number(stored.port)
+    port: Number(stored.port) || 8998,
+    token: String(stored.token || "")
   };
 }
 
@@ -38,17 +37,10 @@ async function handleContextDownload(info) {
     showBadge("!", "#dc2626", 5000);
     return;
   }
-  let pathname = "";
-  try { pathname = new URL(url).pathname; } catch { return; }
-  if (/\.(m3u8|mpd|m4s|ts)$/i.test(pathname)) {
+  const { port, token } = await getConfig();
+  if (!token) {
     showBadge("!", "#dc2626", 5000);
-    chrome.action.setTitle({title:"AeroGet：串流入口或片段不是完整文件。HLS 请复制入口到桌面端的「手动视频」；不会加入普通下载。"});
-    return;
-  }
-  const { port, token, verified } = await getConfig();
-  if (!Number.isInteger(port) || port < 1 || port > 65535 || !token || !verified) {
-    showBadge("!", "#dc2626", 5000);
-    chrome.action.setTitle({ title: "AeroGet：请在扩展设置填实际端口和 Token，再验证并保存配对" });
+    chrome.action.setTitle({ title: "AeroGet：请先打开扩展选项填写 Token" });
     return;
   }
   const source = info.linkUrl ? "link" : (info.mediaType || "media");

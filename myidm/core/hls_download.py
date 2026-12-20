@@ -1,4 +1,4 @@
-"""Download ordinary, unencrypted MPEG-TS VOD manifests; no remuxing."""
+"""Download unencrypted MPEG-TS VOD; local discontinuity remux is explicitly opt-in."""
 from __future__ import annotations
 
 import asyncio
@@ -11,7 +11,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import net, proxy as routes
-from .hls_manifest import MAX_MANIFEST_BYTES, MAX_SEGMENTS, MAX_URL, ManifestError, parse_hls
+from .hls_manifest import MAX_MANIFEST_BYTES, MAX_SEGMENTS, MAX_URL, Manifest, ManifestError, parse_hls
+from .hls_remux import RemuxError, Remuxer, remux_local
 
 MAX_MANIFEST_REQUESTS = 4
 MAX_SEGMENT_BYTES = 64 * 1024 * 1024
@@ -114,7 +115,7 @@ async def _response(url: str, route: _CheckedRoute, *, limit: int, timeout: int,
         conn.discard()
 
 
-async def _playlist(url: str, route: _CheckedRoute) -> tuple[str, ...]:
+async def _playlist(url: str, route: _CheckedRoute, *, allow_discontinuities=False) -> Manifest:
     visited: set[str] = set()
     for _ in range(MAX_MANIFEST_REQUESTS):
         if url in visited:
@@ -127,13 +128,13 @@ async def _playlist(url: str, route: _CheckedRoute) -> tuple[str, ...]:
                 buf.extend(chunk)
         visited.update((url, final))
         try:
-            manifest = parse_hls(bytes(buf), final)
+            manifest = parse_hls(bytes(buf), final, allow_discontinuities=allow_discontinuities)
         except ManifestError as exc:
             raise HLSDownloadError(str(exc)) from exc
         if manifest.segments:
             if len(manifest.segments) > MAX_SEGMENTS:
                 raise HLSDownloadError("HLS 分片数量超过限制")
-            return manifest.segments
+            return manifest
         if not manifest.variants:
             raise HLSDownloadError("HLS 清单没有可下载的分片")
         # The parser supplies only video variants in descending quality order.
@@ -192,8 +193,54 @@ def _publish(temp: Path, dest: Path) -> Path:
     raise HLSDownloadError("无法生成不冲突的下载文件名")
 
 
+async def _stream_segment(address, route, file, written):
+    frame = _TSFraming()
+    limit = min(MAX_SEGMENT_BYTES, MAX_TOTAL_BYTES - written)
+    if limit <= 0:
+        raise HLSDownloadError("HLS 下载超过总大小限制")
+    async with _response(address, route, limit=limit, timeout=SEGMENT_TIMEOUT, complete=True) as (_, stream):
+        async for data in stream:
+            frame.add(data)
+            if file.write(data) != len(data):
+                raise HLSDownloadError("MPEG-TS 文件写入不完整")
+            written += len(data)
+    frame.finish()
+    return written
+
+
+async def _remux_download(plan, route, dest, local_remux, on_progress):
+    # Verify explicit trusted executable before fetching any TS payload.
+    await asyncio.to_thread(local_remux.checked_exe)
+    written, total = 0, len(plan.segments)
+    if on_progress is not None:
+        on_progress(0, total, 0)
+    # The same directory/filesystem as dest is required for atomic publishing.
+    with tempfile.TemporaryDirectory(prefix=".aeroget-hls-remux-", dir=dest.parent) as temp_dir:
+        root = Path(temp_dir)
+        epochs = []
+        starts = [a for a, _ in plan.epochs] + [total]
+        for i, (a, dur) in enumerate(plan.epochs):
+            filename = f"epoch-{i:04d}.ts"
+            epochs.append((filename, dur))
+            with root.joinpath(filename).open("xb") as fd:
+                for n in range(a, starts[i + 1]):
+                    written = await _stream_segment(plan.segments[n], route, fd, written)
+                    if on_progress is not None:
+                        on_progress(n + 1, total, written)
+                    await asyncio.sleep(0)
+                fd.flush()
+                os.fsync(fd.fileno())
+        route.check()
+        path = await remux_local(local_remux, root, tuple(epochs))
+        route.check()
+        with path.open("r+b") as ready:
+            os.fsync(ready.fileno())
+        return _publish(path, dest)
+
+
 async def download_hls(
-    url: str, dest: Path, *, proxy=None, on_progress: Progress | None = None
+    url: str, dest: Path, *, proxy=None, on_progress: Progress | None = None,
+    local_remux: Remuxer | None = None
 ) -> Path:
     """Download publicly accessible HLS VOD and publish a .ts file on success."""
     dest = Path(dest)
@@ -205,8 +252,16 @@ async def download_hls(
     temp: Path | None = None
     try:
         async with asyncio.timeout(DOWNLOAD_TIMEOUT):
-            segments = await _playlist(url, route)
+            plan = await _playlist(url, route, allow_discontinuities=local_remux is not None)
             dest.parent.mkdir(parents=True, exist_ok=True)
+            if plan.epochs:
+                if not isinstance(local_remux, Remuxer):
+                    raise HLSDownloadError("未显式配置经校验的本机重封装器。")
+                try:
+                    return await _remux_download(plan, route, dest, local_remux, on_progress)
+                except RemuxError as exc:
+                    raise HLSDownloadError(str(exc)) from exc
+            segments = plan.segments
             fd, tmp = tempfile.mkstemp(prefix=".aeroget-hls-", suffix=".part", dir=dest.parent)
             temp = Path(tmp)
             try:
@@ -220,17 +275,7 @@ async def download_hls(
                 if on_progress is not None:
                     on_progress(0, total, 0)
                 for index, address in enumerate(segments, start=1):
-                    frame = _TSFraming()
-                    limit = min(MAX_SEGMENT_BYTES, MAX_TOTAL_BYTES - written)
-                    if limit <= 0:
-                        raise HLSDownloadError("HLS 下载超出总大小限制")
-                    async with _response(address, route, limit=limit, timeout=SEGMENT_TIMEOUT, complete=True) as (_, stream):
-                        async for data in stream:
-                            frame.add(data)
-                            if file.write(data) != len(data):
-                                raise HLSDownloadError("MPEG-TS 文件写入不完整")
-                            written += len(data)
-                    frame.finish()
+                    written = await _stream_segment(address, route, file, written)
                     if on_progress is not None:
                         on_progress(index, total, written)
                     # Last progress callback can cooperatively request cancellation.

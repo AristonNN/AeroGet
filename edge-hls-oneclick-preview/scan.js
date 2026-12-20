@@ -50,6 +50,7 @@ async function scanAeroActiveTab() {
     const [{result}] = await chrome.scripting.executeScript({target:{tabId:tab.id},func:scanAeroPage});
     const hlsCount = result.filter(item => item.kind === "playlist").length;
     state.textContent = result.length ? "找到 " + result.length + " 个候选" + (hlsCount ? "，其中 " + hlsCount + " 个是 HLS 视频流（已识别，未检查是否可下载）" : "") + "。仅下载你有权保存的内容。" : "当前页没有识别到候选。";
+    const hlsRows = [];
     for (const item of result) {
       const row = document.createElement("li");
       const label = document.createElement("span");
@@ -68,6 +69,12 @@ async function scanAeroActiveTab() {
         row.append(tip);
       }
       list.append(row);
+      if (item.kind === "playlist") hlsRows.push([item,row]);
+    }
+    if (hlsRows.length) {
+      const ready = await globalThis.AeroGetHlsBridge.available();
+      for (const [item,row] of hlsRows)
+        if (row.isConnected) globalThis.AeroGetHlsBridge.add(item,row,state,ready);
     }
   } catch (err) { state.textContent = "扫描失败：" + (err.message || err); }
   finally { button.disabled = false; }
@@ -80,7 +87,7 @@ document.getElementById("watch").addEventListener("click", async () => {
  try {
   const [tab] = await chrome.tabs.query({active:true,currentWindow:true});
   if (!tab?.id || !/^https?:\/\//i.test(tab.url || "")) throw new Error("请打开普通网页");
-  await chrome.scripting.executeScript({target:{tabId:tab.id},files:["watch.js"]});
+  await chrome.scripting.executeScript({target:{tabId:tab.id},files:["video-bridge.js","watch.js"]});
   text.textContent="本页嗅探已开启；发现候选后会浮出提示。换页后需要重新开启。";
  } catch(e) {text.textContent="未能开启："+(e.message||e);}
 });

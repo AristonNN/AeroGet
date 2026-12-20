@@ -1,57 +1,82 @@
-const PAIR_DEFAULTS={port:null,token:"",pairingVerifiedPort:null};
-const byId=id=>document.getElementById(id);
-const $port=byId("port"),$token=byId("token"),$status=byId("status"),$save=byId("save"),$test=byId("test"),$rules=byId("ruleStatus");
-function status(text,color="#9aa3b2"){$status.textContent=text;$status.style.color=color;}
-function formEdited(){status("输入已变化，尚未验证。点「验证并保存配对」应用新配对。");}
-async function load(){
-  const stored=await chrome.storage.local.get({...PAIR_DEFAULTS,...AUTO_DEFAULTS});
-  byId("autoEnabled").checked=stored.autoEnabled===true;
-  for(const key of ["autoTypes","autoMin","autoSites","autoExclude"])byId(key).value=stored[key];
-  const port=Number(stored.port);
-  $port.value=Number.isInteger(port)&&port>=1&&port<=65535?String(port):"";
-  $token.value=String(stored.token||"");
-  if(!$port.value)status("未填端口。请照抄桌面「浏览器扩展」显示的实际端口。此处不使用默认端口。");
-  else if($token.value&&stored.pairingVerifiedPort===port)status("上次保存的端口已通过验证。桌面重启或换端口后，请重新测试。");
-  else status("已填的端口和 Token 尚未验证；请与桌面端核对后，点「验证并保存配对」。");
+const DEFAULTS = { port: 8998, token: "" };
+const $port = document.getElementById("port");
+const $token = document.getElementById("token");
+const $status = document.getElementById("status");
+
+async function load() {
+  const stored = await chrome.storage.local.get({...DEFAULTS,...AUTO_DEFAULTS});
+  document.getElementById("autoEnabled").checked = stored.autoEnabled === true;
+  for (const key of ["autoTypes","autoMin","autoSites","autoExclude"]) {
+    document.getElementById(key).value = stored[key];
+  }
+  $port.value = stored.port || 8998;
+  $token.value = String(stored.token || "");
 }
-function readForm(){
-  if(!$port.value.trim())throw new Error("请填写 Maker 1.0.1「浏览器扩展」状态行的实际端口。只粘贴 Token 还不能配对。");
-  const port=Number($port.value);
-  if(!Number.isInteger(port)||port<1||port>65535)throw new Error("端口必须是 1–65535 的整数。");
-  const token=$token.value.trim();
-  if(!token)throw new Error("请从正在运行的 Maker 1.0.1 的「浏览器扩展」复制 Token，并粘贴这里。");
-  return {port,token};
+
+function readForm() {
+  const port = Number($port.value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("端口必须是 1–65535 的整数");
+  }
+  const token = $token.value.trim();
+  if (!token) throw new Error("Token 不能为空");
+  return { port, token };
 }
-async function verify(save){
-  let cfg;
-  try{cfg=readForm();}catch(err){status(err.message,"#ff8a8a");return;}
-  $save.disabled=$test.disabled=true;
-  status("正在验证端口 "+cfg.port+"…");
-  try{
-    const reply=await probeAeroConnection(cfg.port,cfg.token);
-    if(Number($port.value)!==cfg.port||$token.value.trim()!==cfg.token){formEdited();return;}
-    if(!reply.ok){status(reply.text+(save?" 未保存这次输入。":""),"#ff8a8a");return;}
-    if(save){
-      await chrome.storage.local.set({...cfg,pairingVerifiedPort:cfg.port});
-      status("配对成功，已保存端口 "+cfg.port+"。视频入口请复制到桌面端的「手动视频」。","#22c55e");
-    }else status(reply.text+" 仅测试，未保存更改。","#22c55e");
-  }catch{status("没能完成验证或保存。请重试。","#ff8a8a");}
-  finally{$save.disabled=$test.disabled=false;}
-}
-async function saveRules(){
-  try{
-    const cfg={autoEnabled:byId("autoEnabled").checked};
-    for(const key of ["autoTypes","autoSites","autoExclude"])cfg[key]=byId(key).value.trim();
-    cfg.autoMin=byId("autoMin").valueAsNumber;
-    if(cfg.autoEnabled)compileRules(cfg);
-    if(!Number.isFinite(cfg.autoMin))cfg.autoMin=AUTO_DEFAULTS.autoMin;
+
+async function save() {
+  try {
+    const cfg = readForm();
+    cfg.autoEnabled = document.getElementById("autoEnabled").checked;
+    for (const key of ["autoTypes","autoSites","autoExclude"]) {
+      cfg[key] = document.getElementById(key).value.trim();
+    }
+    cfg.autoMin = document.getElementById("autoMin").valueAsNumber;
+    if (cfg.autoEnabled) compileRules(cfg);
+    if (!Number.isFinite(cfg.autoMin)) cfg.autoMin = AUTO_DEFAULTS.autoMin;
     await chrome.storage.local.set(cfg);
-    $rules.textContent="已保存普通下载规则。自动接管仍需要先验证并保存配对。";
-  }catch(err){$rules.textContent=String(err.message||err);}
+    $status.textContent = "已保存。";
+    $status.style.color = "#22c55e";
+  } catch (err) {
+    $status.textContent = String(err.message || err);
+    $status.style.color = "#ff8a8a";
+  }
 }
-$save.addEventListener("click",()=>verify(true));
-$test.addEventListener("click",()=>verify(false));
-$port.addEventListener("input",formEdited);
-$token.addEventListener("input",formEdited);
-byId("saveRules").addEventListener("click",saveRules);
+
+async function test() {
+  let cfg;
+  try {
+    cfg = readForm();
+  } catch (err) {
+    $status.textContent = String(err.message || err);
+    $status.style.color = "#ff8a8a";
+    return;
+  }
+  $status.textContent = "连接中…";
+  $status.style.color = "#9aa3b2";
+  try {
+    const resp = await fetch(`http://127.0.0.1:${cfg.port}/ping`, {
+      redirect: "error", credentials: "omit", signal: AbortSignal.timeout(5000),
+      headers: { "X-AeroGet-Token": cfg.token }
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error === "invalid token"
+        ? "Token 错误"
+        : (data.error || `HTTP ${resp.status}`));
+    }
+    if (data.handoff_protocol !== 2) {
+      $status.textContent = "已连接旧版桌面端。自动接管需要 AeroGet 1.0.1，下载将保留在 Edge。";
+      $status.style.color = "#d97706";
+      return;
+    }
+    $status.textContent = `连接成功：${data.name} ${data.version}（端口 ${data.port}）`;
+    $status.style.color = "#22c55e";
+  } catch (err) {
+    $status.textContent = `连接失败：${err.message || err}（请确认 AeroGet 正在运行，端口和 Token 正确）`;
+    $status.style.color = "#ff8a8a";
+  }
+}
+
+document.getElementById("save").addEventListener("click", save);
+document.getElementById("test").addEventListener("click", test);
 load();

@@ -26,12 +26,14 @@ class ManifestError(ValueError):
 class Manifest:
     variants: tuple[str, ...] = ()
     segments: tuple[str, ...] = ()
+    # (first segment index, total EXTINF seconds); present only when opt-in and discontinuous.
+    epochs: tuple[tuple[int, float], ...] = ()
 
 
 # Metadata which cannot change the storage format or introduce a second URL.
 _VARIANT_ATTRS = {
     "BANDWIDTH", "AVERAGE-BANDWIDTH", "RESOLUTION", "CODECS",
-    "FRAME-RATE", "VIDEO-RANGE", "HDCP-LEVEL", "CLOSED-CAPTIONS",
+    "FRAME-RATE", "VIDEO-RANGE", "HDCP-LEVEL", "CLOSED-CAPTIONS", "PROGRAM-ID",
 }
 _REJECT = {
     "#EXT-X-KEY": "仅支持未加密点播，密钥、DRM 和鉴权不受支持。",
@@ -150,6 +152,8 @@ def _attributes(text: str | None) -> dict[str, str]:
         if key in attrs:
             _fail("HLS 属性重复。")
         if text[pos:pos + 1] == '"':
+            if key == "PROGRAM-ID":
+                _fail("HLS PROGRAM-ID 必须是十进制整数。")
             end = text.find('"', pos + 1)
             if end < 0:
                 _fail("HLS 引号不完整。")
@@ -181,6 +185,10 @@ def _quality(raw: str | None) -> tuple[int, int]:
         _fail("受 HDCP 保护的清单不受支持。")
     if set(attrs) - _VARIANT_ATTRS:
         _fail("HLS 清晰度含有未知属性，无法安全确认格式。")
+    # Pre-v6 HLS can carry a legacy program identifier. Treat it only as
+    # informational metadata: never use it to pick a rendition or URL.
+    if "PROGRAM-ID" in attrs:
+        _digits(attrs["PROGRAM-ID"], allow_zero=True)
     bandwidth = _digits(attrs.get("BANDWIDTH"))
     if "AVERAGE-BANDWIDTH" in attrs:
         _digits(attrs["AVERAGE-BANDWIDTH"])
@@ -197,7 +205,7 @@ def _quality(raw: str | None) -> tuple[int, int]:
     return area, bandwidth
 
 
-def parse_hls(data: bytes, base_url: str) -> Manifest:
+def parse_hls(data: bytes, base_url: str, *, allow_discontinuities=False) -> Manifest:
     """Return one ordered tuple of URL references; perform no network access."""
     if not isinstance(data, bytes) or not 1 <= len(data) <= MAX_MANIFEST_BYTES:
         _fail("HLS 清单为空、不是二进制字节或超出允许大小。")
@@ -219,6 +227,8 @@ def parse_hls(data: bytes, base_url: str) -> Manifest:
     pending = None
     mode = ""
     ended = False
+    starts = [0]
+    durations: list[float] = []
 
     for line in lines[1:]:
         if not line or (line.startswith("#") and not line.startswith("#EXT")):
@@ -246,6 +256,13 @@ def parse_hls(data: bytes, base_url: str) -> Manifest:
 
         tag, colon, raw = line.partition(":")
         value = raw if colon else None
+        if tag == "#EXT-X-DISCONTINUITY" and allow_discontinuities:
+            if value is not None or pending is not None or mode != "media" or not segments or starts[-1] == len(segments):
+                _fail("HLS 时间线断点位置不合法。")
+            if len(starts) >= 512:
+                _fail("HLS 时间线组超过上限。")
+            starts.append(len(segments))
+            continue
         if tag in _REJECT:
             if tag != "#EXT-X-KEY" or _attributes(value) != {"METHOD": "NONE"}:
                 _fail(_REJECT[tag])
@@ -268,6 +285,7 @@ def parse_hls(data: bytes, base_url: str) -> Manifest:
             duration = value.split(",", 1)[0]
             if not _SECONDS.fullmatch(duration) or not 0 < float(duration) <= 86400:
                 _fail("HLS 分段时长不合法。")
+            durations.append(float(duration))
             mode, pending = "media", True
         elif tag == "#EXT-X-ENDLIST":
             if value is not None or mode != "media" or not segments:
@@ -317,4 +335,10 @@ def parse_hls(data: bytes, base_url: str) -> Manifest:
         return Manifest(variants=tuple(dict.fromkeys(uri for _, uri in master)))
     if not ended or not segments:
         _fail("未给出完整的 HLS 点播结束标记，不接管直播或未完成清单。")
+    if starts[-1] == len(segments):
+        _fail("HLS 断点后没有可下载的片段。")
+    if len(starts) > 1:
+        ends = [*starts[1:], len(segments)]
+        epochs = tuple((a, sum(durations[a:b])) for a, b in zip(starts, ends))
+        return Manifest(segments=tuple(segments), epochs=epochs)
     return Manifest(segments=tuple(segments))

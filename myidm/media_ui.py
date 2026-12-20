@@ -180,8 +180,11 @@ class VideoDialog(QDialog):
             dest, proxy = self._destination_for(url)
             download = self._downloader
             if download is None:
+                from functools import partial
                 from .core.hls_download import download_hls
-                download = download_hls
+                from .core.hls_remux import Remuxer
+                remux = Remuxer.from_environment()
+                download = partial(download_hls, local_remux=remux) if remux is not None else download_hls
         except ImportError:
             self.status_line.setText("HLS 下载组件未就绪。未发起网络请求。")
             return
