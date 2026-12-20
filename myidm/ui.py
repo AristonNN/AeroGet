@@ -1,9 +1,8 @@
-"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v0.4.0）。"""
+"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v0.5.0）。"""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import subprocess
 import threading
@@ -57,8 +56,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .core import recovery
 from .core.dl import RateLimiter, Task, safe_filename
 from .core.local_api import LocalApiServer, api_config_path, load_or_create_api_config
+from .recovery_ui import RecoveryControls
 from .visuals import DARK, LIGHT, CellDelegate, Sparkline, glyph, style
 
 _ICON_PATH = Path(__file__).resolve().parent / "assets" / "aeroget.ico"
@@ -123,12 +124,18 @@ class Item:
     error: str = ""
     started: float = 0.0
     delete_on_cancel: bool = False
+    attempt: int = 0
+    retry_at: float = 0
+    resume_on_open: bool = False
+    done_at_start: int = 0
 
 
 class Bridge(QObject):
     progress = Signal(object, object, object, float)  # item, done, total, speed
     state = Signal(object, str, str)  # item, status, error
     renamed = Signal(object, str)  # item, new dest
+    failed = Signal(object, object)
+    phase = Signal(object, str)
     log = Signal(str)
     external_added = Signal(object, object)  # payload, Future
 
@@ -158,10 +165,10 @@ class Runner(QThread):
         self.loop.call_soon_threadsafe(self.loop.stop)
 
 
-class MainWindow(QMainWindow):
+class MainWindow(RecoveryControls, QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AeroGet · 下载管理器 v0.4.0")
+        self.setWindowTitle("AeroGet · 下载管理器 v0.5.0")
         self.setWindowIcon(QIcon(str(_ICON_PATH)))
         screen = self.screen().availableGeometry()
         self.setMinimumSize(920, 540)
@@ -176,6 +183,9 @@ class MainWindow(QMainWindow):
         self.download_dir = Path.home() / "Downloads"
         self.global_limiter = RateLimiter(0)
         self._build()
+        self.init_recovery()
+        self.bridge.phase.connect(self._on_phase)
+        self.bridge.failed.connect(self._on_failure)
         self.bridge.progress.connect(self._on_progress)
         self.bridge.state.connect(self._on_state)
         self.bridge.renamed.connect(self._on_renamed)
@@ -185,6 +195,7 @@ class MainWindow(QMainWindow):
         self._load_queue()
         self._pulse = QTimer(self)
         self._pulse.timeout.connect(lambda: self.summary(True))
+        self._pulse.timeout.connect(lambda: self.recover_due())
         self._pulse.start(500)
         self.summary()
         self.api_config = load_or_create_api_config()
@@ -204,6 +215,7 @@ class MainWindow(QMainWindow):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._save_queue)
         self._timer.start(2000)
+        QTimer.singleShot(0, self.recovery_boot)
 
     # ---------- UI ----------
     def icon_pix(self, name, tint="muted", size=18):
@@ -267,8 +279,8 @@ class MainWindow(QMainWindow):
         rail.setObjectName("rail")
         rail.setFixedWidth(192)
         left = QVBoxLayout(rail)
-        left.setContentsMargins(14, 23, 14, 16)
-        left.setSpacing(6)
+        left.setContentsMargins(14, 18, 14, 12)
+        left.setSpacing(3)
         logo = QHBoxLayout()
         logo.setContentsMargins(6, 0, 1, 0)
         logo.setSpacing(8)
@@ -278,7 +290,7 @@ class MainWindow(QMainWindow):
         logo.addWidget(self._label("AeroGet", "brand"))
         logo.addStretch()
         left.addLayout(logo)
-        left.addSpacing(28)
+        left.addSpacing(14)
         left.addWidget(self._label("  下载管理", "caption"))
         left.addSpacing(3)
         self.nav = []
@@ -286,18 +298,19 @@ class MainWindow(QMainWindow):
         self.section = 0
         self.views = [
             ("全部任务", "all", ()),
-            ("下载队列", "download", ("准备", "下载中", "排队")),
+            ("下载队列", "download", recovery.ACTIVE + ("排队",)),
+            ("等待恢复", "retry", recovery.WAITING),
             ("已暂停", "paused", ("已暂停",)),
             ("已完成", "done", ("完成",)),
-            ("失败与取消", "alert", ("失败", "已取消")),
+            ("需要处理", "alert", recovery.ISSUES),
         ]
         for i, (label, icon, _) in enumerate(self.views):
             btn = self._btn("  " + label, icon, lambda _, j=i: self.select_view(j), "nav")
             btn.setCheckable(True)
             btn.setChecked(i == 0)
-            btn.setFixedHeight(43)
-            if i == 4:
-                btn.setToolTip("下载失败或已取消的任务")
+            btn.setFixedHeight(36)
+            if i == 5:
+                btn.setToolTip("链接失效、版本变化、失败或已取消的任务")
             box = QHBoxLayout(btn)
             box.setContentsMargins(0, 0, 14, 0)
             box.addStretch()
@@ -310,13 +323,15 @@ class MainWindow(QMainWindow):
         left.addStretch()
         self.btn_browser = self._btn("  浏览器扩展", "browser", self.do_browser_settings, "nav")
         self.btn_log = self._btn("  下载日志", "log", self.show_logs, "nav")
+        self.btn_restore = self._btn("  稳定性与恢复", "retry", self.show_recovery, "nav")
         self.btn_config = self._btn("  下载设置", "settings", self.show_options, "nav")
-        for b in (self.btn_browser, self.btn_log, self.btn_config):
+        for b in (self.btn_browser, self.btn_log, self.btn_restore, self.btn_config):
+            b.setFixedHeight(36)
             left.addWidget(b)
         left.addSpacing(10)
         foot = QHBoxLayout()
         foot.setContentsMargins(11, 0, 10, 0)
-        foot.addWidget(self._label("v0.4.0", "version"))
+        foot.addWidget(self._label("v0.5.0", "version"))
         foot.addStretch()
         self.btn_theme = self._btn("", "sun", self.toggle_theme, tip="切换主题")
         foot.addWidget(self.btn_theme)
@@ -427,6 +442,9 @@ class MainWindow(QMainWindow):
         self.btn_cancel = self._btn("取消", "cancel", self.confirm_cancel, tip="取消所选任务并删除临时文件")
         self.btn_remove = self._btn("移除", "trash", self.confirm_remove, "danger", "从列表移除所选任务")
         self.btn_open_task = self._btn("定位文件", "folder", self.do_open_selected_dir)
+        self.btn_more = self._btn(
+            "恢复操作", "link", self.more_actions, tip="更新地址、检查文件一致性或更改保存位置"
+        )
         self.btn_detail = self._btn("详情", "info", self.show_selected)
         for b in (self.btn_start, self.btn_pause):
             toolbar.addWidget(b)
@@ -439,6 +457,7 @@ class MainWindow(QMainWindow):
         for b in (self.btn_resume, self.btn_retry, self.btn_cancel, self.btn_remove):
             toolbar.addWidget(b)
         toolbar.addStretch()
+        toolbar.addWidget(self.btn_more)
         toolbar.addWidget(self.btn_detail)
         toolbar.addWidget(self.btn_open_task)
         queue.addLayout(toolbar)
@@ -591,7 +610,9 @@ class MainWindow(QMainWindow):
         note.setWordWrap(True)
         box.addWidget(note)
         row = QHBoxLayout()
-        row.addWidget(self._label("设置对本次运行生效", "muted"))
+        restore = self._btn("稳定性与恢复", "retry", self.show_recovery, "secondary")
+        row.addWidget(restore)
+        row.addWidget(self._label("常规设置对本次运行生效", "muted"))
         row.addStretch()
         done = QPushButton("完成")
         done.setObjectName("primary")
@@ -691,21 +712,29 @@ class MainWindow(QMainWindow):
             else:
                 self.empty_text.setText("还没有下载任务")
                 self.empty_hint.setText("在上方粘贴链接，或把链接拖到窗口中")
-        self.btn_start.setEnabled(any(counts[s] for s in ("排队", "已暂停", "失败", "已取消")))
-        self.btn_pause.setEnabled(bool(live or counts["排队"]))
+        self.btn_start.setEnabled(any(counts[s] for s in ("排队", "已暂停", "失败") + recovery.WAITING))
+        self.btn_pause.setEnabled(
+            bool(live or counts["排队"] or any(counts[t] for t in recovery.ACTIVE + recovery.WAITING))
+        )
         self.update_buttons()
 
     def update_buttons(self):
         rows = self._selected_rows()
         selected = [self.items[r] for r in rows if r < len(self.items)]
-        active = any(it.status in ("准备", "下载中", "排队") for it in selected)
+        active = any(it.status in recovery.ACTIVE + recovery.WAITING + ("排队",) for it in selected)
         self.btn_resume.setText("暂停" if active else "继续")
         self.btn_resume.setIcon(QIcon(self.icon_pix("pause" if active else "play")))
         self.btn_resume.setEnabled(
             active or any(it.status == "已暂停" and it.atask is None for it in selected)
         )
         self.btn_retry.setEnabled(
-            any(it.status in ("失败", "已取消") and it.atask is None for it in selected)
+            any(it.status in recovery.ISSUES + recovery.WAITING and it.atask is None for it in selected)
+        )
+        self.btn_more.setEnabled(bool(self._one_stopped()))
+        self.btn_more.setToolTip(
+            "更新地址、检查文件一致性或更改保存位置"
+            if self.btn_more.isEnabled()
+            else "请选择一项已停止的未完成任务"
         )
         self.btn_cancel.setEnabled(any(it.status not in ("完成", "已取消") for it in selected))
         for btn in (self.btn_remove, self.btn_detail, self.btn_open_task):
@@ -713,13 +742,14 @@ class MainWindow(QMainWindow):
 
     def toggle_selected(self):
         indices = self._selected_rows()
-        if any(self.items[r].status in ("准备", "下载中", "排队") for r in indices):
+        if any(self.items[r].status in recovery.ACTIVE + recovery.WAITING + ("排队",) for r in indices):
             self._pause_rows(indices)
         else:
             for r in indices:
                 it = self.items[r]
                 if it.status == "已暂停" and it.atask is None:
                     it.status = "排队"
+                    it.attempt = 0
                     it.task = None
                     self._refresh_row(r)
         self._schedule()
@@ -768,7 +798,26 @@ class MainWindow(QMainWindow):
             action = menu.addAction(button.icon(), button.text())
             action.setEnabled(button.isEnabled())
             action.triggered.connect(button.click)
+        menu.addSeparator()
+        self.add_recovery_actions(menu)
         menu.exec(self.table.viewport().mapToGlobal(point))
+        menu.deleteLater()
+
+    def add_recovery_actions(self, menu):
+        for label, func in (
+            ("更新下载地址", self.change_link),
+            ("检查文件一致性", self.check_item),
+            ("更改保存位置", self.change_folder),
+        ):
+            action = menu.addAction(label)
+            action.setEnabled(bool(self._one_stopped()))
+            action.triggered.connect(func)
+
+    def more_actions(self):
+        menu = QMenu(self)
+        self.add_recovery_actions(menu)
+        menu.exec(self.btn_more.mapToGlobal(self.btn_more.rect().bottomLeft()))
+        menu.deleteLater()
 
     def show_selected(self):
         if self._selected_rows():
@@ -781,21 +830,29 @@ class MainWindow(QMainWindow):
 
     def _load_queue(self) -> None:
         p = self._queue_file()
-        if not p.exists():
-            return
         try:
-            data = json.loads(p.read_text("utf-8-sig"))
-            if not isinstance(data, dict) or not isinstance(data.get("items"), list):
-                raise ValueError("队列结构不正确")
-        except (OSError, ValueError) as exc:
+            data, fallback = recovery.read_record(p, "items")
+            if not data:
+                return
+            if fallback:
+                self._log("已使用上一次有效队列备份，等待手动确认后继续")
+        except (OSError, recovery.PreserveError) as exc:
             self._queue_read_error = True
-            self._log(f"旧队列读取失败，保留原文件，本次队列将另存为 queue-recovery.json。{exc}")
-            return
+            self._log(f"原队列已保留，尝试读取 queue-recovery.json。{exc}")
+            try:
+                data, _ = recovery.read_record(p.with_name("queue-recovery.json"), "items")
+            except (OSError, recovery.PreserveError):
+                return
+            if not data:
+                return
+            fallback = True
         for rec in data.get("items", []):
             try:
                 status = rec.get("status", "已暂停")
-                if status in ("准备", "下载中"):
-                    status = "已暂停"
+                interrupted = status in recovery.ACTIVE + recovery.WAITING + ("排队",)
+                if interrupted or rec.get("resume_on_open"):
+                    allow = self.policy.auto_crash if interrupted else self.policy.auto_open
+                    status = "排队" if allow and not fallback else "已暂停"
                 item = Item(
                     url=rec["url"],
                     dest=Path(rec["dest"]),
@@ -808,6 +865,17 @@ class MainWindow(QMainWindow):
                     error=rec.get("error", ""),
                 )
                 self._restore_progress(item)
+                if interrupted and item.dest.exists() and not recovery.sidecars(item.dest)[0].exists():
+                    item.status = "需要处理"
+                    item.error = "同名文件已存在，请先确认它是否已下载完成。"
+                if item.proxy and not self.policy.proxy and rec.get("status") == "等待代理":
+                    item.status = "已暂停"
+                if item.status == "排队" and rec.get("status") in recovery.WAITING:
+                    resume_at = float(rec.get("retry_at", 0))
+                    if resume_at > time.time():
+                        item.status = rec["status"]
+                        item.retry_at = resume_at
+                        item.attempt = int(rec.get("attempt", 0))
                 self.items.append(item)
                 self.table.insertRow(len(self.items) - 1)
                 self._refresh_row(len(self.items) - 1)
@@ -821,17 +889,22 @@ class MainWindow(QMainWindow):
             part = item.dest.with_name(item.dest.name + ".part")
             if item.status == "完成" and item.dest.is_file():
                 item.done = item.total = item.dest.stat().st_size
-            elif state.exists():
-                data = json.loads(state.read_text("utf-8-sig"))
-                item.total = int(data.get("size", 0))
-                item.done = sum(int(b) - int(a) + 1 for a, b in data.get("done", []))
+            elif state.exists() or recovery.backup(state).exists():
+                data, _ = recovery.read_record(state)
+                item.total = data["size"]
+                item.done = sum(b - a + 1 for a, b in data["done"])
+                if not part.is_file():
+                    item.done = 0
+                    item.status = "断点异常"
+                    item.error = "临时文件已丢失，请检查保存位置"
             elif part.exists():
-                item.done = part.stat().st_size
-                item.total = 0
-        except Exception:  # noqa: BLE001
-            pass
+                item.status = "断点异常"
+                item.error = "缺少分段记录，保留原临时文件"
+        except (OSError, recovery.PreserveError) as exc:
+            item.status = "断点异常"
+            item.error = str(exc)
 
-    def _save_queue(self) -> None:
+    def _save_queue(self) -> bool:
         try:
             p = self._queue_file()
             if self._queue_read_error:
@@ -849,17 +922,20 @@ class MainWindow(QMainWindow):
                         "checksum": it.checksum,
                         "limit_kb": it.limit_kb,
                         "status": it.status,
+                        "resume_on_open": it.resume_on_open and it.status == "已暂停",
+                        "attempt": it.attempt,
+                        "retry_at": it.retry_at if it.status in recovery.WAITING else 0,
                         "error": it.error,
                     }
                 )
             if items == self._saved:
-                return
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"items": items}, ensure_ascii=False, indent=1), "utf-8")
-            os.replace(tmp, p)
+                return True
+            recovery.store(p, {"items": items}, "items", self.policy.backup)
             self._saved = items
+            return True
         except (OSError, TypeError, ValueError) as exc:
             self._log(f"保存队列失败：{exc}")
+            return False
 
     # ---------- helpers ----------
     def _log(self, text: str) -> None:
@@ -871,6 +947,7 @@ class MainWindow(QMainWindow):
                 cand.exists()
                 or cand.with_name(cand.name + ".part").exists()
                 or cand.with_name(cand.name + ".idmstate").exists()
+                or cand.with_name(cand.name + ".idmstate.bak").exists()
             ):
                 return True
             return any(it.dest == cand for it in self.items)
@@ -918,7 +995,11 @@ class MainWindow(QMainWindow):
             fmt_bytes(it.total) if it.total or it.status == "完成" else "—",
             "—",
             fmt_speed(it.speed) if it.status == "下载中" else "—",
-            fmt_eta(eta) if eta else "—",
+            (
+                f"{max(0, int(it.retry_at - time.time() + 0.99))}s 后重试"
+                if it.retry_at and it.status in recovery.WAITING
+                else (fmt_eta(eta) if eta else "—")
+            ),
             it.status,
         )
         for c, v in enumerate(vals):
@@ -993,7 +1074,7 @@ class MainWindow(QMainWindow):
                 fut.set_result({"ok": False, "error": "only http/https allowed", "status_code": 400})
                 return
             for row, it in enumerate(self.items):
-                if it.url == url and it.status in ("排队", "准备", "下载中", "已暂停"):
+                if it.url == url and it.status in recovery.ACTIVE + recovery.WAITING + ("排队", "已暂停"):
                     fut.set_result({"ok": True, "id": row + 1, "duplicate": True})
                     return
             name = safe_filename(unquote(urlsplit(url).path.rsplit("/", 1)[-1]) or "download.bin")
@@ -1127,7 +1208,10 @@ class MainWindow(QMainWindow):
         if item.atask is not None:
             return
         item.started = time.monotonic()
-        item.status = "准备"
+        item.done_at_start = item.done
+        item.resume_on_open = False
+        item.retry_at = 0
+        item.status = "重试中" if item.attempt else "准备"
         item.error = ""
         item.speed = 0.0
         self._refresh_row(row)
@@ -1149,6 +1233,10 @@ class MainWindow(QMainWindow):
             log=log_msg,
             checksum=item.checksum,
             limiter=limiter,
+            retries=2 if self.policy.network and (not item.proxy or self.policy.proxy) else 1,
+            policy=self.policy,
+            budget=self.budget,
+            phase=lambda status: self.bridge.phase.emit(item, status),
             renamed=lambda p: self.bridge.renamed.emit(item, str(p)),
         )
         item.task = task
@@ -1163,6 +1251,7 @@ class MainWindow(QMainWindow):
                     try:
                         task.part_path.unlink(missing_ok=True)
                         task.state_path.unlink(missing_ok=True)
+                        recovery.backup(task.state_path).unlink(missing_ok=True)
                     except Exception:  # noqa: BLE001
                         pass
                     self.bridge.state.emit(item, "已取消", "")
@@ -1171,9 +1260,9 @@ class MainWindow(QMainWindow):
                 else:
                     self.bridge.state.emit(item, "已取消", "")
             except Exception as e:  # noqa: BLE001
-                self.bridge.state.emit(item, "失败", f"{type(e).__name__}: {e}")
-                self.bridge.log.emit(f"失败：{item.dest.name} → {e}")
+                self.bridge.failed.emit(item, e)
 
+        self._save_queue()
         item.atask = self.runner.submit(run())
 
     def _on_progress(self, item: Item, done, total, speed: float) -> None:
@@ -1184,9 +1273,8 @@ class MainWindow(QMainWindow):
         it.done = int(done)
         it.total = int(total)
         it.speed = float(speed)
-        if it.status in ("准备", "下载中"):
-            if it.done > 0:
-                it.status = "下载中"
+        if it.status in ("准备", "下载中", "重试中") and it.done > 0:
+            it.status = "下载中"
         self._refresh_row(row)
 
     def _on_state(self, item: Item, status: str, err: str) -> None:
@@ -1196,21 +1284,23 @@ class MainWindow(QMainWindow):
         it = item
         it.status = status
         it.error = err
-        if it.task is not None:
+        if it.task is not None and it.task.size:
             it.total = it.task.size
             it.done = it.task.done_bytes
         if status == "已取消":
             it.done = it.total = 0
-        if status == "完成" and it.total:
+        elif status == "完成":
             it.done = it.total
-            it.speed = 0.0
-        if status in ("完成", "失败", "已取消", "已暂停"):
-            it.atask = None
-            it.speed = 0.0
+            it.attempt = 0
+        elif status in recovery.ISSUES + recovery.WAITING + ("已暂停",):
+            self._restore_progress(it)
+        if status not in recovery.WAITING:
+            it.retry_at = 0
+        it.atask = None
+        it.speed = 0
         self._refresh_row(row)
         self._save_queue()
-        if status in ("完成", "失败", "已取消", "已暂停"):
-            self._schedule()
+        self._schedule()
 
     def _on_renamed(self, item: Item, dest: str) -> None:
         if item not in self.items:
@@ -1219,14 +1309,17 @@ class MainWindow(QMainWindow):
         self.items[row].dest = Path(dest)
         self._refresh_row(row)
         self._log(f"文件名已更新：{Path(dest).name}")
+        self._save_queue()
 
     def do_start_all(self) -> None:
         for row, it in enumerate(self.items):
-            if it.status in ("排队", "已暂停", "失败", "已取消") and it.atask is None:
+            if it.status in ("排队", "已暂停", "失败") + recovery.WAITING and it.atask is None:
                 it.status = "排队"
                 it.error = ""
                 it.task = None
                 it.delete_on_cancel = False
+                it.attempt = 0
+                it.retry_at = 0
                 self._refresh_row(row)
         self._schedule()
 
@@ -1236,13 +1329,15 @@ class MainWindow(QMainWindow):
     def _pause_rows(self, rows):
         for row in rows:
             it = self.items[row]
-            if it.atask is not None:
+            it.resume_on_open = False
+            if it.atask is not None and it.status != "已取消":
                 it.status = "已暂停"
                 if it.task is not None:
                     it.task.pause()
                 it.atask.cancel()
                 self._refresh_row(row)
-            elif it.status == "排队":
+            elif it.status in recovery.WAITING + ("排队",):
+                it.retry_at = 0
                 it.status = "已暂停"
                 self._refresh_row(row)
         self._save_queue()
@@ -1250,11 +1345,13 @@ class MainWindow(QMainWindow):
 
     def do_resume_all(self) -> None:
         for row, it in enumerate(self.items):
-            if it.status in ("已暂停", "失败", "已取消") and it.atask is None:
+            if it.status in ("已暂停", "失败") + recovery.WAITING and it.atask is None:
                 it.status = "排队"
                 it.error = ""
                 it.task = None
                 it.delete_on_cancel = False
+                it.attempt = 0
+                it.retry_at = 0
                 self._refresh_row(row)
         self._schedule()
 
@@ -1284,6 +1381,7 @@ class MainWindow(QMainWindow):
                 try:
                     it.dest.with_name(it.dest.name + ".part").unlink(missing_ok=True)
                     it.dest.with_name(it.dest.name + ".idmstate").unlink(missing_ok=True)
+                    it.dest.with_name(it.dest.name + ".idmstate.bak").unlink(missing_ok=True)
                 except Exception:  # noqa: BLE001
                     pass
             self._refresh_row(row)
@@ -1293,11 +1391,13 @@ class MainWindow(QMainWindow):
     def do_retry_selected(self) -> None:
         for row in self._selected_rows():
             it = self.items[row]
-            if it.status in ("失败", "已取消", "已暂停") and it.atask is None:
+            if it.status in recovery.ISSUES + recovery.WAITING + ("已暂停",) and it.atask is None:
                 it.status = "排队"
                 it.error = ""
                 it.task = None
                 it.delete_on_cancel = False
+                it.attempt = 0
+                it.retry_at = 0
                 self._refresh_row(row)
         self._schedule()
 
@@ -1313,6 +1413,7 @@ class MainWindow(QMainWindow):
                 try:
                     it.dest.with_name(it.dest.name + ".part").unlink(missing_ok=True)
                     it.dest.with_name(it.dest.name + ".idmstate").unlink(missing_ok=True)
+                    it.dest.with_name(it.dest.name + ".idmstate.bak").unlink(missing_ok=True)
                 except Exception:  # noqa: BLE001
                     pass
             self.items.pop(row)
@@ -1395,15 +1496,21 @@ class MainWindow(QMainWindow):
         self._timer.stop()
         self._pulse.stop()
         self._closing = True
-        if self.api_server is not None:
-            self.api_server.stop()
+        # Pause downloads before the HTTP listener's blocking shutdown.
         for it in self.items:
+            it.resume_on_open = it.status in recovery.ACTIVE + recovery.WAITING + ("排队",)
+            if it.resume_on_open:
+                it.status = "已暂停"
+                it.retry_at = 0
             if it.atask is not None:
                 if it.task:
                     it.task.pause()
                 if not it.delete_on_cancel:
                     it.status = "已暂停"
                 it.atask.cancel()
+        self._save_queue()
+        if self.api_server is not None:
+            self.api_server.stop()
         self.runner.stop()
         # 等待网络协程写完 .idmstate，再销毁 Qt 接收对象。
         self.runner.wait()

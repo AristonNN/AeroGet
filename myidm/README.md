@@ -1,7 +1,9 @@
 # AeroGet
 
-IDM 风格分段下载器（Python + PySide6）。当前版本 v0.4.0。
+IDM 风格分段下载器（Python + PySide6）。当前版本 v0.5.0。
 产品名：**AeroGet · Fast Multi-Thread Downloader**；Python 包名和配置目录仍保留 `myidm`，不影响已有 Token 和队列。
+
+详见 [v0.5.0 恢复操作与测试说明](CHANGELOG-v0.5.0.md)。左下角进入「稳定性与恢复」，选中已停止任务可使用「恢复操作」。新版桌面应用兼容原 Edge 扩展。
 
 ## 启动
 
@@ -14,7 +16,7 @@ python -m myidm
 
 ## 浏览器扩展（Edge）
 
-AeroGet v0.4.0 启动时会在进程内启动一个只监听 `127.0.0.1` 的本地接收服务，供 Edge 扩展提交下载链接。**它不是独立的后台服务**，关闭 AeroGet 后扩展就无法连接。
+AeroGet v0.5.0 启动时会在进程内启动一个只监听 `127.0.0.1` 的本地接收服务，供 Edge 扩展提交下载链接。**它不是独立的后台服务**，关闭 AeroGet 后扩展就无法连接。
 
 1. 启动 AeroGet，点窗口左下角 **浏览器扩展**，复制 Token（默认端口 8998）。
 2. 在 Edge 打开 `edge://extensions`，开启“开发人员模式”。
@@ -52,5 +54,6 @@ AeroGet v0.4.0 启动时会在进程内启动一个只监听 `127.0.0.1` 的本�
 ## 测试
 
 ```powershell
-python -m unittest myidm.test_download myidm.test_local_api
+python -m unittest myidm.test_download myidm.test_local_api myidm.test_recovery
 ```
+

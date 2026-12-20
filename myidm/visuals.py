@@ -274,6 +274,19 @@ class CellDelegate(QStyledItemDelegate):
         elif col == 5:
             tint = {
                 "完成": "green",
+                "等待代理": "orange",
+                "等待网络": "orange",
+                "等待服务": "orange",
+                "磁盘不足": "red",
+                "文件占用": "orange",
+                "链接失效": "red",
+                "文件变化": "red",
+                "恢复中": "accent",
+                "重试中": "accent",
+                "校验中": "green",
+                "校验失败": "red",
+                "需要处理": "orange",
+                "断点异常": "red",
                 "已暂停": "orange",
                 "失败": "red",
                 "准备": "accent",
@@ -284,7 +297,7 @@ class CellDelegate(QStyledItemDelegate):
             bg.setAlpha(25)
             p.setPen(Qt.NoPen)
             p.setBrush(bg)
-            p.drawRoundedRect(QRectF(rect.x() + 5, y - 12, 72, 24), 12, 12)
+            p.drawRoundedRect(QRectF(rect.x() + 5, y - 12, 82, 24), 12, 12)
             p.setBrush(fg)
             p.drawEllipse(QPointF(rect.x() + 17, y), 3, 3)
             p.setPen(fg)

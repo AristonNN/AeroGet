@@ -63,7 +63,7 @@ async def run(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="AeroGet", description="AeroGet 多线程分段下载器 v0.4.0")
+    ap = argparse.ArgumentParser(prog="AeroGet", description="AeroGet 多线程分段下载器 v0.5.0")
     ap.add_argument("url")
     ap.add_argument("-o", "--output", help="保存为指定文件")
     ap.add_argument("-d", "--dir", help="保存目录")

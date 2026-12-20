@@ -23,8 +23,10 @@ MAX_REDIRECTS = 8
 
 
 class HttpError(RuntimeError):
-    def __init__(self, status: int, msg: str = "") -> None:
+    def __init__(self, status: int, msg: str = "", headers=None) -> None:
         super().__init__(f"HTTP {status} {msg}".strip())
+        delay = (headers or {}).get("retry-after", "")
+        self.retry_after = int(delay) if delay.isdigit() and len(delay) < 8 else 0
         self.status = status
 
 
@@ -349,16 +351,18 @@ class Conn:
             status, headers = await self.request()
             if status == 200:
                 return 0, False, headers
-        raise HttpError(status, "探测失败")
+        raise HttpError(status, "探测失败", headers)
 
     async def stream(self, start, end, *, total=0, validator=""):
         status, headers = await self.request((start, end))
         if status != 206:
             self.discard()
-            raise HttpError(status, "分段请求失败")
+            raise HttpError(status, "分段请求失败", headers)
         check_range(headers, start, end, total)
         tag = headers.get("etag") or headers.get("last-modified")
-        if validator and tag and tag != validator:
+        if headers.get("content-encoding", "identity").lower() not in ("identity", ""):
+            raise RangeError("分段传输的编码发生变化")
+        if validator and tag != validator:
             raise RangeError("服务器文件版本已变化，请重新下载")
         async for piece in read_stream(self.reader, headers, end - start + 1):
             yield piece

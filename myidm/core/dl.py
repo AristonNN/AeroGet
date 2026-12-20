@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import os
 import re
 import time
@@ -16,11 +15,12 @@ from typing import Callable, Optional
 from urllib.parse import unquote, urlsplit
 
 from . import net
+from . import recovery as rec
 
 MIB = 1024 * 1024
 BLOCK = 32 * MIB  # 单次 Range 上限，实际分配取决于余量和连接速度
 MIN_SPLIT = MIB
-STATE_EVERY = 1.0
+
 
 Progress = Callable[[int, int, float], None]
 
@@ -161,6 +161,7 @@ def _is_reserved(dest: Path) -> bool:
         dest.exists()
         or dest.with_name(dest.name + ".part").exists()
         or dest.with_name(dest.name + ".idmstate").exists()
+        or dest.with_name(dest.name + ".idmstate.bak").exists()
     )
 
 
@@ -207,6 +208,12 @@ class Task:
     limiter: Optional[RateLimiter] = None
     renamed: Optional[Callable[[Path], None]] = None
 
+    policy: rec.Policy = field(default_factory=rec.Policy)
+    phase: Optional[Callable[[str], None]] = None
+    budget: rec.SpaceBudget = field(default_factory=rec.SpaceBudget)
+    _index: rec.BlockIndex = field(default_factory=rec.BlockIndex)
+    _last_space: float = 0
+    _verified: bool = False
     size: int = 0
     range_ok: bool = False
     etag: str = ""
@@ -259,110 +266,119 @@ class Task:
         # 只发布不可变快照，界面线程不会遍历正在修改的下载区间。
         return self._snap
 
-    async def prepare(self) -> None:
-        if self._prepared:
-            return
+    def _phase(self, status):
+        if self.phase:
+            self.phase(status)
+
+    def _check_space(self):
+        remaining = max(0, self.size - self.done_bytes)
+        self._last_space = self.budget.check(id(self), self.dest.parent, remaining)
+
+    async def _inspect(self, conn, size, ranges, headers, force=False):
+        record, used_backup = rec.read_record(self.state_path)
+        if not record:
+            if force and self.part_path.exists():
+                raise rec.PreserveError("缺少断点信息，无法确认原数据，已保留临时文件")
+            return None
+        if not self.part_path.is_file():
+            raise rec.PreserveError("临时文件已移走或被删除，无法直接恢复")
+        if used_backup:
+            self._log("主断点不可用，已从上一次有效记录恢复")
+        self._phase("恢复中")
+        if record.get("streaming"):
+            if force:
+                raise rec.PreserveError("原下载不支持断点续传，请新建下载任务")
+            if record.get("url") != self.url:
+                raise rec.PreserveError("原任务不支持更换地址续传")
+            self._log("原服务器不支持分段，本次将从头重新接收")
+            return record
+        tag = headers.get("etag") or headers.get("last-modified", "")
+        self._index, bad = await rec.complete_io(
+            rec.BlockIndex.load, self.part_path, record, lambda: self.paused
+        )
+        spans = self._index.spans()
+        if bad:
+            self._log(f"已定位 {bad} 个损坏或缺失的数据块，将仅补下载这些块和未完成部分")
+        self._done = [Segment(a, b) for a, b in spans]
+        self.done_bytes = sum(s.size for s in self._done)
+        if record.get("done"):
+            old_origin = record.get("final_origin")
+            if old_origin and old_origin != list(rec.origin(conn.url)):
+                record = {**record, "full_check": True}
+            await rec.verify_source(conn, self.part_path, record, size, ranges, tag, self.url, spans, force)
+        return record
+
+    async def validate_remote(self):
+        """Preview link changes and integrity checks without mutating any queue or file."""
+        rec.origin(self.url)
         conn = net.Conn(self.url, proxy=self.proxy, headers=self.headers)
         try:
             size, ranges, headers = await conn.negotiate()
+            rec.check_type(headers, self.dest, self.url)
+            record = await self._inspect(conn, size, ranges, headers, True)
+            return (
+                size,
+                self.done_bytes,
+                sum(b - a + 1 for a, b in record["done"]) - self.done_bytes if record else 0,
+            )
+        finally:
+            conn.discard()
+
+    async def prepare(self):
+        if self._prepared:
+            return
+        rec.origin(self.url)
+        conn = net.Conn(self.url, proxy=self.proxy, headers=self.headers)
+        try:
+            size, ranges, headers = await conn.negotiate()
+            rec.check_type(headers, self.dest, self.url)
+            if ranges and size <= 0:
+                raise DownloadError("文件大小未知，不能安全分段")
             self._origin = conn.url
             self._request_headers = conn.headers.copy()
             self._response = headers
-            self._prepare_file(size, ranges, headers, conn.url)
+            self._last_position = self._last_saved = -1
+            self._verified = False
+            self.size = size
+            self.range_ok = ranges
+            self.etag = headers.get("etag") or headers.get("last-modified", "")
+            self._done = []
+            self.done_bytes = 0
+            self._index = rec.BlockIndex()
+            self.dest.parent.mkdir(parents=True, exist_ok=True)
+            record = await self._inspect(conn, size, ranges, headers)
+            if not record:
+                original_dest = self.dest
+                picked = choose_filename(headers, conn.url, self.url, self.dest)
+                self.dest = unique_path(self.dest.with_name(picked or self.dest.name))
+                if self.renamed and self.dest != original_dest:
+                    self.renamed(self.dest)
+            self._check_space()
+            if not record:
+                with self.part_path.open("xb"):
+                    pass
+            if ranges:
+                self._rebuild_queue()
+                if record:
+                    self._log(f"已核实 {self.done_bytes / MIB:.2f} MiB 断点数据")
+            else:
+                self._log("服务器不支持 Range，本任务中断后将从头接收")
+            self._prepared = True
             self._seed = conn
+            self._phase("下载中")
         except BaseException:
             conn.discard()
+            self.budget.release(id(self))
             raise
 
-    def _prepare_file(self, size, range_ok, headers, final_url) -> None:
-        self._last_position = self._last_saved = -1
-        if size <= 0 and range_ok:
-            raise DownloadError("服务器没有返回文件大小，无法分段下载")
-        self.size = size
-        self.range_ok = range_ok
-        self.etag = headers.get("etag", "") or headers.get("last-modified", "")
-        self.dest.parent.mkdir(parents=True, exist_ok=True)
-
-        original_dest = self.dest
-        has_state = self.part_path.exists() and self.state_path.exists()
-        if not has_state:
-            picked = choose_filename(headers, final_url, self.url, self.dest)
-            if picked and picked != self.dest.name:
-                new_dest = unique_path(self.dest.with_name(picked))
-                self.dest = new_dest
-                self._log(f"使用服务器文件名：{new_dest.name}")
-            new_dest = unique_path(self.dest)
-            if new_dest != self.dest:
-                self.dest = new_dest
-                self._log(f"重名处理：{self.dest.name}")
-        if self.renamed is not None and self.dest != original_dest:
-            self.renamed(self.dest)
-
-        if not self.range_ok:
-            self._done = []
-            self._open_new()
-            self._queue = deque()
-            self.done_bytes = 0
-            self._prepared = True
-            self._log("服务器不支持 Range，使用单连接流式下载")
-            return
-
-        if has_state:
-            self._load_state()
-            if not self._done:
-                self._open_new()
-        else:
-            self._done = []
-            self._open_new()
-
-        self.done_bytes = sum(s.size for s in self._done)
-        self._rebuild_queue()
-        self._prepared = True
-
-    def _open_new(self) -> None:
-        # 先建立空文件，正式写入时按文件系统能力启用稀疏写入。
-        self.part_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.part_path, "wb"):
-            pass
-
-    def _write_at(self, offset: int, data: bytes) -> None:
-        # 所有协程在同一个下载事件循环中运行，seek 和 write 中间没有 await。
+    def _write_at(self, offset, data):
         if offset != self._last_position:
             self._fh.seek(offset)
         self._last_position = -1
         if self._fh.write(data) != len(data):
-            raise DownloadError("文件写入不完整，请检查剩余磁盘空间")
+            raise rec.LowSpace(len(data), 0)
         self._last_position = offset + len(data)
-
-    def _load_state(self) -> None:
-        try:
-            data = json.loads(self.state_path.read_text("utf-8"))
-        except Exception:  # noqa: BLE001
-            self._done = []
-            self._log("断点状态损坏，将重新下载")
-            return
-        if not isinstance(data, dict) or data.get("size") != self.size:
-            self._done = []
-            self._log("文件大小已变化，将重新下载")
-            return
-        if self.etag and data.get("etag") and data["etag"] != self.etag:
-            self._done = []
-            self._log("服务器文件已变化（ETag/Last-Modified 不一致），将重新下载")
-            return
-        try:
-            spans = sorted((int(a), int(b)) for a, b in data.get("done", []))
-            actual = self.part_path.stat().st_size
-            limit = min(self.size, actual)
-            if (
-                actual > self.size
-                or any(a < 0 or b < a or b >= limit for a, b in spans)
-                or any(b >= c for (_, b), (c, _) in zip(spans, spans[1:]))
-            ):
-                raise ValueError("区间超出文件范围")
-            self._done = [Segment(a, b) for a, b in spans]
-        except (ValueError, TypeError):
-            self._done = []
-            self._log("断点区间不正确，将重新下载")
+        self._index.record(offset, data)
 
     def _rebuild_queue(self) -> None:
         self._queue.clear()
@@ -383,19 +399,47 @@ class Task:
         self.block_size = max(1, min(BLOCK, (todo + self._desired - 1) // self._desired))
         self._log(f"分段下载 · 初始 {self._desired} 路 · 上限 {self._cap} 路")
 
-    def _save_state(self) -> None:
-        if self._last_saved == self.done_bytes:
+    def _durable(self, fd, payload):
+        # Flush data before publishing a snapshot. New writes beyond the snapshot are never claimed.
+        if fd is not None and payload["done"]:
+            os.fsync(fd)
+        rec.store(self.state_path, payload, rotate=self.policy.backup)
+
+    async def _save_state(self, streaming=False):
+        if self._last_saved == self.done_bytes and not streaming:
             return
+        saved = self.done_bytes
         payload = {
             "url": self.url,
             "size": self.size,
             "etag": self.etag,
+            "final_origin": list(rec.origin(self._origin)),
             "done": [[s.start, s.end] for s in self._done],
+            "blocks": self._index.snapshot(),
+            "streaming": streaming,
         }
-        tmp = self.state_path.with_name(self.state_path.name + ".tmp")
-        tmp.write_text(json.dumps(payload), "utf-8")
-        os.replace(tmp, self.state_path)
-        self._last_saved = self.done_bytes
+        fd = self._fh.fileno() if self._fh is not None else None
+        if saved == self.size and saved and self.policy.verify and not self.paused:
+            # At EOF workers no longer mutate .part. Verify while the OS flushes the file.
+            self._phase("校验中")
+            pair = asyncio.gather(
+                rec.complete_io(self._durable, fd, payload),
+                rec.complete_io(self._readback, payload),
+                return_exceptions=True,
+            )
+            try:
+                flush, check = await asyncio.shield(pair)
+            except asyncio.CancelledError:
+                await pair
+                raise
+            if isinstance(flush, BaseException):
+                raise flush
+            if isinstance(check, BaseException):
+                raise check
+            self._verified = True
+        else:
+            await rec.complete_io(self._durable, fd, payload)
+        self._last_saved = saved
 
     def _mark_done(self, start: int, end: int) -> None:
         """写入所有权由 _claim 独占。只合并相邻项，不重复扫描全部历史。"""
@@ -414,6 +458,7 @@ class Task:
         else:
             parts.insert(i, Segment(start, end))
         self.done_bytes += end - start + 1
+        self.budget.update(id(self), self.size - self.done_bytes)
 
     def _claim(self, lane_id: int, speed: float) -> Optional[Segment]:
         """只有此处能交付区间，分配和收缩区间在同一事件循环内原子完成。"""
@@ -486,15 +531,17 @@ class Task:
                 raise
             except (OSError, net.HttpError, asyncio.IncompleteReadError) as exc:
                 conn.discard()
-                if isinstance(exc, net.HttpError) and exc.status not in (408, 429, 500, 502, 503, 504):
+                if isinstance(exc, net.HttpError):
                     raise
-                if isinstance(exc, OSError) and exc.errno in (13, 28):
+                if isinstance(exc, OSError) and (
+                    exc.errno in (13, 28) or getattr(exc, "winerror", None) in (32, 33, 112)
+                ):
                     raise
                 self._errors += 1
                 if not seg.size:
                     return
                 if attempt + 1 >= self.retries:
-                    raise DownloadError(f"分段下载失败，已尝试 {attempt + 1} 次：{exc}") from exc
+                    raise
                 # 已失效的长连接可以直接重连，服务端限流时则退避。
                 delay = (
                     0.05 if attempt == 0 and isinstance(exc, ConnectionError) else min(0.5 * 2**attempt, 6)
@@ -564,7 +611,8 @@ class Task:
         self._active = 1
         last = 0.0
         try:
-            with open(self.part_path, "wb") as fh:
+            await self._save_state(streaming=True)
+            with open(self.part_path, "wb", buffering=0) as fh:
                 async for data in net.read_stream(conn.reader, self._response):
                     if self.paused:
                         raise asyncio.CancelledError
@@ -572,17 +620,28 @@ class Task:
                         await self.limiter.acquire(len(data))
                     if fh.write(data) != len(data):
                         raise DownloadError("文件写入不完整")
+                    self._index.record(self.done_bytes, data)
                     self.done_bytes += len(data)
+                    self.budget.update(id(self), max(0, self.size - self.done_bytes))
+                    if time.monotonic() - self._last_space >= 2:
+                        self._check_space()
                     if time.monotonic() - last > 0.25:
                         last = time.monotonic()
                         self._report()
+                await rec.complete_io(os.fsync, fh.fileno())
         finally:
             self._active = 0
         if self.size and self.size != self.done_bytes:
             raise DownloadError("文件接收不完整")
         self.size = self.done_bytes
+        self._done = [Segment(0, self.size - 1)] if self.size else []
 
     # ---------- 校验/收尾 ----------
+    def _readback(self, payload):
+        _, bad = rec.BlockIndex.load(self.part_path, payload, lambda: self.paused)
+        if bad:
+            raise rec.PreserveError(f"{bad} 个分段写入校验失败，重试时将补下损坏区间", "校验失败")
+
     def _verify(self, path: Path) -> None:
         raw = (self.checksum or "").strip().lower()
         if not raw:
@@ -600,6 +659,8 @@ class Task:
         h = algo()
         with open(path, "rb") as f:
             for buf in iter(lambda: f.read(1024 * 1024), b""):
+                if self.paused:
+                    raise asyncio.CancelledError
                 h.update(buf)
         got = h.hexdigest()
         if got != raw:
@@ -612,8 +673,16 @@ class Task:
             self.dest = unique_path(self.dest)
             if self.renamed:
                 self.renamed(self.dest)
-        os.replace(part, self.dest)
-        state.unlink(missing_ok=True)
+        if os.name == "nt":
+            os.rename(part, self.dest)
+        else:
+            os.link(part, self.dest)
+            part.unlink()
+        for marker in (state, rec.backup(state)):
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError as exc:
+                self._log(f"已完成，无法清理断点记录：{exc}")
         return self.dest
 
     async def _parallel(self) -> None:
@@ -635,7 +704,7 @@ class Task:
                     workers[slot] = asyncio.create_task(self._worker(slot))
 
         try:
-            self._save_state()
+            await self._save_state()
             launch()
             while workers:
                 done, _ = await asyncio.wait(
@@ -650,8 +719,10 @@ class Task:
                     continue
                 last_tick = now
                 speed = self._report()
-                if now - last_save >= STATE_EVERY:
-                    self._save_state()
+                if now - self._last_space >= 2:
+                    self._check_space()
+                if now - last_save >= self.policy.interval and self.done_bytes < self.size:
+                    await self._save_state()
                     last_save = now
                 if now - last_tune >= 0.7 and not self.paused:
                     remaining = self.size - self.done_bytes
@@ -674,10 +745,12 @@ class Task:
                 worker.cancel()
             if workers:
                 await asyncio.gather(*workers.values(), return_exceptions=True)
-            self._fh.close()
-            self._fh = None
-            self._save_state()
-            self._snap = ()
+            try:
+                await self._save_state()
+            finally:
+                self._fh.close()
+                self._fh = None
+                self._snap = ()
 
     async def run(self) -> Path:
         try:
@@ -697,8 +770,14 @@ class Task:
                 raise DownloadError(f"文件未完成：{self.done_bytes}/{self.size}")
             if self.progress:
                 self.progress(self.done_bytes, self.size, 0.0)
+            if self._index.spans() != ([[0, self.size - 1]] if self.size else []):
+                raise rec.PreserveError("仍有未完成区间，不能交付文件", "校验失败")
+            if self.policy.verify or self.checksum:
+                self._phase("校验中")
+            if self.policy.verify and not self._verified:
+                await rec.complete_io(self._readback, {"blocks": self._index.snapshot(), "size": self.size})
             if self.checksum:
-                await asyncio.to_thread(self._verify, self.part_path)
+                await rec.complete_io(self._verify, self.part_path)
             if self.paused:
                 raise asyncio.CancelledError
             return self._finalize()
@@ -707,6 +786,7 @@ class Task:
                 self._seed.discard()
                 self._seed = None
             self._prepared = False
+            self.budget.release(id(self))
 
     def pause(self) -> None:
         self.paused = True
