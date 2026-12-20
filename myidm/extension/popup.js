@@ -1,5 +1,6 @@
 const DEFAULTS = { port: 8998, token: "" };
 const $state = document.getElementById("state");
+const NO_PAIRING = "未配对桌面端：仍可嗅探视频。要用普通下载联动，请打开 Maker 1.0.1，把桌面端的端口和 Token 填入扩展设置，再点「测试连接」。";
 
 async function getConfig() {
   const stored = await chrome.storage.local.get(DEFAULTS);
@@ -9,23 +10,15 @@ async function getConfig() {
 async function refresh() {
   const cfg = await getConfig();
   const {autoEnabled} = await chrome.storage.local.get({autoEnabled:false});
-  $state.textContent = `端口 ${cfg.port} · Token ${cfg.token ? "已设置" : "未设置"}\n自动接管${autoEnabled ? "开启" : "关闭"} · 右键可单独下载。提取后到桌面端勾选文件。`;
+  $state.textContent = `端口 ${cfg.port} · Token ${cfg.token ? "已设置" : "未设置"}\n自动接管${autoEnabled ? "开启" : "关闭"} · 右键可单独下载。提取后到桌面端勾选文件。${cfg.token ? "" : "\n" + NO_PAIRING}`;
 }
 
 async function test() {
   const cfg = await getConfig();
+  if (!cfg.token) { $state.textContent = NO_PAIRING; return; }
   $state.textContent = "连接中…";
-  try {
-    const resp = await fetch(`http://127.0.0.1:${cfg.port}/ping`, {
-      redirect: "error", credentials: "omit", signal: AbortSignal.timeout(5000),
-      headers: { "X-AeroGet-Token": cfg.token }
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-    $state.textContent = `连接成功：${data.name} ${data.version}，端口 ${data.port}`;
-  } catch (err) {
-    $state.textContent = `连接失败：${err.message || err}\n请确认 AeroGet 正在运行，且设置里的端口/Token 正确。`;
-  }
+  const reply=await probeAeroConnection(cfg.port,cfg.token);
+  $state.textContent=reply.text;
 }
 
 document.getElementById("test").addEventListener("click", test);

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "AeroGet 下载助手（Edge）",
-  "version": "1.0.1",
-  "description": "右键下载、提取当前页面链接，可按类型、大小与网站选择自动接管。",
+  "name": "AeroGet 下载助手（Maker 1.0.1 兼容版）",
+  "version": "1.1.5",
+  "description": "支持 Maker 1.0.1 的普通下载。视频嗅探仅提供受支持的手动下载入口。",
   "permissions": [
     "contextMenus",
     "storage",

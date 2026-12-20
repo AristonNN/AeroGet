@@ -9,7 +9,7 @@
     #state { white-space: pre-wrap; color: #9aa3b2; font-size: 12px; line-height: 1.6; margin-bottom: 10px; }
     button { background: #2a2f39; color: #d7dae0; border: 1px solid #333a46; border-radius: 6px; padding: 6px 10px; cursor: pointer; margin-right: 6px; }
     button.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; }
-  </style>
+  #candidates {max-height:240px;overflow:auto;padding-left:18px;font-size:12px;} #candidates li {margin-bottom:8px;overflow-wrap:anywhere;} #candidates span {display:block;} #scan-state {font-size:12px;}</style>
 </head>
 <body>
   <h1>AeroGet 下载助手</h1>
@@ -17,6 +17,6 @@
   <button id="extract" class="primary">提取当前页链接</button>
   <button id="test">测试连接</button>
   <button id="options">设置</button>
-  <script src="popup.js"></script>
+  <p><button id="scan">扫描本页视频和文件</button></p><p><button id="watch" class="primary">开启本页自动嗅探</button></p><div id="scan-state" role="status"></div><ul id="candidates"></ul><script src="connection.js"></script><script src="popup.js"></script><script src="scan.js"></script>
 </body>
 </html>

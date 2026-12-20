@@ -37,6 +37,13 @@ async function handleContextDownload(info) {
     showBadge("!", "#dc2626", 5000);
     return;
   }
+  let pathname = "";
+  try { pathname = new URL(url).pathname; } catch { return; }
+  if (/\.(m3u8|mpd|m4s|ts)$/i.test(pathname)) {
+    showBadge("!", "#dc2626", 5000);
+    chrome.action.setTitle({title:"AeroGet：串流入口或片段不是完整文件。HLS 请复制入口到桌面端的「手动视频」；不会加入普通下载。"});
+    return;
+  }
   const { port, token } = await getConfig();
   if (!token) {
     showBadge("!", "#dc2626", 5000);

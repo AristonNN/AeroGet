@@ -53,28 +53,9 @@ async function test() {
   }
   $status.textContent = "连接中…";
   $status.style.color = "#9aa3b2";
-  try {
-    const resp = await fetch(`http://127.0.0.1:${cfg.port}/ping`, {
-      redirect: "error", credentials: "omit", signal: AbortSignal.timeout(5000),
-      headers: { "X-AeroGet-Token": cfg.token }
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || !data.ok) {
-      throw new Error(data.error === "invalid token"
-        ? "Token 错误"
-        : (data.error || `HTTP ${resp.status}`));
-    }
-    if (data.handoff_protocol !== 2) {
-      $status.textContent = "已连接旧版桌面端。自动接管需要 AeroGet 1.0.1，下载将保留在 Edge。";
-      $status.style.color = "#d97706";
-      return;
-    }
-    $status.textContent = `连接成功：${data.name} ${data.version}（端口 ${data.port}）`;
-    $status.style.color = "#22c55e";
-  } catch (err) {
-    $status.textContent = `连接失败：${err.message || err}（请确认 AeroGet 正在运行，端口和 Token 正确）`;
-    $status.style.color = "#ff8a8a";
-  }
+  const reply = await probeAeroConnection(cfg.port,cfg.token);
+  $status.textContent = reply.text;
+  $status.style.color = reply.ok ? "#22c55e" : "#ff8a8a";
 }
 
 document.getElementById("save").addEventListener("click", save);
