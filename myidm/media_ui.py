@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
     QPushButton, QVBoxLayout,
 )
 
+from .core.net import HttpError
+
 
 def manual_video_link(text: str) -> tuple[str, str]:
     """Classify by the path suffix only; never fetch a page to discover videos."""
@@ -37,6 +39,10 @@ def manual_video_link(text: str) -> tuple[str, str]:
 
 
 def safe_error(exc: Exception) -> str:
+    if isinstance(exc, TimeoutError):
+        return "请求或处理超时。本次未保存文件。"
+    if isinstance(exc, HttpError) and exc.status in (401, 403):
+        return f"服务器拒绝访问（HTTP {exc.status}）。本次未保存文件。"
     text = re.sub(r"(?i)\b(?:https?|socks5)://[^\s]+", "[地址已隐藏]", str(exc))
     text = " ".join(text.split())[:320]
     return text or type(exc).__name__
@@ -228,6 +234,12 @@ class VideoDialog(QDialog):
         if self._job is not job or job.cancelled.is_set():
             return
         if type(done) is not int or type(total) is not int or total < 1 or not 0 <= done <= total:
+            return
+        # Segment completion is not file completion: remux, validate, then publish.
+        if done == total:
+            self.progress.setRange(0, 0)
+            stage = "正在转换并校验 MP4" if job.dest.suffix.lower() == ".mp4" else "正在检查并保存文件"
+            self.status_line.setText(f"已收齐 {total} 段，{stage}…")
             return
         # Keep the Qt progress bar range safe even if the input data is very large.
         self.progress.setRange(0, 1000)
