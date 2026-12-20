@@ -13,7 +13,7 @@ from typing import Callable, Optional
 from urllib.parse import urlsplit
 
 
-API_VERSION = "0.3.0"
+API_VERSION = "0.4.0"
 MAX_BODY = 16 * 1024
 
 

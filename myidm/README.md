@@ -1,6 +1,6 @@
 # AeroGet
 
-IDM 风格分段下载器（Python + PySide6）。当前版本 v0.3.0。
+IDM 风格分段下载器（Python + PySide6）。当前版本 v0.4.0。
 产品名：**AeroGet · Fast Multi-Thread Downloader**；Python 包名和配置目录仍保留 `myidm`，不影响已有 Token 和队列。
 
 ## 启动
@@ -14,9 +14,9 @@ python -m myidm
 
 ## 浏览器扩展（Edge）
 
-AeroGet v0.3.0 启动时会在进程内启动一个只监听 `127.0.0.1` 的本地接收服务，供 Edge 扩展提交下载链接。**它不是独立的后台服务**，关闭 AeroGet 后扩展就无法连接。
+AeroGet v0.4.0 启动时会在进程内启动一个只监听 `127.0.0.1` 的本地接收服务，供 Edge 扩展提交下载链接。**它不是独立的后台服务**，关闭 AeroGet 后扩展就无法连接。
 
-1. 启动 AeroGet，点窗口右下角 **浏览器扩展**，复制 Token（默认端口 8998）。
+1. 启动 AeroGet，点窗口左下角 **浏览器扩展**，复制 Token（默认端口 8998）。
 2. 在 Edge 打开 `edge://extensions`，开启“开发人员模式”。
 3. 点“加载已解压的扩展”，选择 `myidm/extension` 文件夹（内部包名仍为 `myidm`）。
 4. 打开扩展的“设置”，填入端口和 Token，点“测试连接”。
@@ -30,12 +30,13 @@ AeroGet v0.3.0 启动时会在进程内启动一个只监听 `127.0.0.1` 的本�
 
 - 队列：`%APPDATA%\myidm\queue.json`
 - 本地 API Token/端口：`%APPDATA%\myidm\api.json`
-- 下载目录、连接数、代理、分类、限速都在主界面设置。
+- 左下角「下载设置」管理下载目录、并发上限、代理、分类、请求头及限速。主题单独保存到 `appearance.ini`。
+- 保存的队列可能包含手动输入的请求头，分享软件时请勿附上 `%APPDATA%\myidm`。
 
 ## 既有功能
 
 - 粘贴链接 / 从剪贴板添加
-- 1–32 连接分段下载、断点续传
+- 每个任务的连接上限可选 1–32。起始最多 8 路，根据文件大小、吞吐量和错误情况调整。分段下载和断点续传要求服务端支持 Range。
 - 多任务队列（默认同时 5 个）
 - SOCKS5 代理
 - Cookie / Referer / User-Agent / 自定义 Header
@@ -51,6 +52,5 @@ AeroGet v0.3.0 启动时会在进程内启动一个只监听 `127.0.0.1` 的本�
 ## 测试
 
 ```powershell
-python myidm/selftest.py
-python myidm/test_local_api.py
+python -m unittest myidm.test_download myidm.test_local_api
 ```

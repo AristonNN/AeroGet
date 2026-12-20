@@ -1,38 +1,56 @@
-"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v0.3.0）。"""
+"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v0.4.0）。"""
 
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import Future
 import json
 import os
 import subprocess
 import threading
 import time
+from collections import Counter
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote, urlsplit
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QClipboard, QColor, QGuiApplication, QIcon, QPainter
-from PySide6.QtCore import QRectF
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QObject,
+    QSettings,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import (
+    QClipboard,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
     QDialog,
     QFileDialog,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
-    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -41,52 +59,9 @@ from PySide6.QtWidgets import (
 
 from .core.dl import RateLimiter, Task, safe_filename
 from .core.local_api import LocalApiServer, api_config_path, load_or_create_api_config
+from .visuals import DARK, LIGHT, CellDelegate, Sparkline, glyph, style
 
 _ICON_PATH = Path(__file__).resolve().parent / "assets" / "aeroget.ico"
-
-
-class ProgressDelegate(QStyledItemDelegate):
-    """IDM 风格进度条：圆角底槽 + 蓝色填充 + 居中百分比。"""
-
-    def paint(self, painter: QPainter, option, index) -> None:
-        frac = index.data(Qt.UserRole)
-        painter.save()
-        if frac is None:
-            painter.setPen(QColor("#7d8797"))
-            painter.drawText(option.rect, Qt.AlignCenter, "-")
-            painter.restore()
-            return
-        try:
-            frac = max(0.0, min(1.0, float(frac)))
-        except Exception:  # noqa: BLE001
-            frac = 0.0
-        rect = option.rect.adjusted(6, 8, -6, -8)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#2a303a"))
-        painter.drawRoundedRect(rect, 4, 4)
-        if frac > 0:
-            fill = QRectF(rect.left(), rect.top(), rect.width() * frac, rect.height())
-            painter.setBrush(QColor("#22c55e" if frac >= 1.0 else "#3b82f6"))
-            painter.drawRoundedRect(fill, 4, 4)
-        painter.setPen(QColor("#ffffff"))
-        painter.drawText(option.rect, Qt.AlignCenter, f"{frac * 100:.1f}%")
-        painter.restore()
-
-QSS = """
-QWidget { background: #1b1e24; color: #d7dae0; font-family: "Microsoft YaHei UI", sans-serif; font-size: 13px; }
-QLabel#title { font-size: 15px; font-weight: 600; color: #ffffff; }
-QLineEdit, QSpinBox { background: #23272f; border: 1px solid #323844; border-radius: 6px; padding: 6px 8px; }
-QLineEdit:focus, QSpinBox:focus { border-color: #4a9eff; }
-QPushButton { background: #2a2f39; border: 1px solid #333a46; border-radius: 6px; padding: 7px 14px; }
-QPushButton:hover { background: #333945; }
-QPushButton#primary { background: #3b82f6; border-color: #3b82f6; color: #ffffff; font-weight: 600; }
-QPushButton#primary:hover { background: #4f8ef7; }
-QPushButton#danger { color: #ff8a8a; }
-QTableWidget { background: #191c22; border: 1px solid #2a2f39; gridline-color: #262b34; }
-QHeaderView::section { background: #23272f; border: 0; padding: 6px; color: #9aa3b2; }
-QPlainTextEdit { background: #15181d; border: 1px solid #2a2f39; font-family: Consolas, monospace; font-size: 12px; }
-"""
 
 
 def fmt_bytes(n: float) -> str:
@@ -130,7 +105,7 @@ def _category(name: str) -> str:
     return "其他"
 
 
-@dataclass
+@dataclass(eq=False)
 class Item:
     url: str
     dest: Path
@@ -140,7 +115,7 @@ class Item:
     checksum: str = ""
     limit_kb: int = 0
     task: Optional[Task] = None
-    atask: Optional[asyncio.Task] = None
+    atask: Optional[Future] = None
     status: str = "排队"
     total: int = 0
     done: int = 0
@@ -151,11 +126,11 @@ class Item:
 
 
 class Bridge(QObject):
-    progress = Signal(int, object, object, float)   # row, done, total, speed
-    state = Signal(int, str, str)                   # row, status, error
-    renamed = Signal(int, str)                      # row, new dest
+    progress = Signal(object, object, object, float)  # item, done, total, speed
+    state = Signal(object, str, str)  # item, status, error
+    renamed = Signal(object, str)  # item, new dest
     log = Signal(str)
-    external_added = Signal(object, object)         # payload, Future
+    external_added = Signal(object, object)  # payload, Future
 
 
 class Runner(QThread):
@@ -168,6 +143,12 @@ class Runner(QThread):
         asyncio.set_event_loop(self.loop)
         self.ready.set()
         self.loop.run_forever()
+        pending = asyncio.all_tasks(self.loop)
+        if pending:
+            self.loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        self.loop.run_until_complete(self.loop.shutdown_asyncgens())
+        self.loop.run_until_complete(self.loop.shutdown_default_executor())
+        self.loop.close()
 
     def submit(self, coro):
         self.ready.wait(5)
@@ -180,9 +161,14 @@ class Runner(QThread):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AeroGet · 多线程下载器 v0.3.0")
+        self.setWindowTitle("AeroGet · 下载管理器 v0.4.0")
         self.setWindowIcon(QIcon(str(_ICON_PATH)))
-        self.resize(1280, 800)
+        screen = self.screen().availableGeometry()
+        self.setMinimumSize(920, 540)
+        self.resize(min(1220, screen.width() - 32), min(760, screen.height() - 64))
+        self._closing = False
+        self._saved = None
+        self._queue_read_error = False
         self.runner = Runner()
         self.runner.start()
         self.bridge = Bridge()
@@ -197,6 +183,10 @@ class MainWindow(QMainWindow):
         self.bridge.external_added.connect(self._on_external_add)
         self.e_dir.setText(str(self.download_dir))
         self._load_queue()
+        self._pulse = QTimer(self)
+        self._pulse.timeout.connect(lambda: self.summary(True))
+        self._pulse.start(500)
+        self.summary()
         self.api_config = load_or_create_api_config()
         self.api_token: str = str(self.api_config["token"])
         self.api_server: Optional[LocalApiServer] = LocalApiServer(
@@ -216,143 +206,573 @@ class MainWindow(QMainWindow):
         self._timer.start(2000)
 
     # ---------- UI ----------
-    def _build(self) -> None:
+    def icon_pix(self, name, tint="muted", size=18):
+        key = name, tint, size
+        if key not in self._icons:
+            self._icons[key] = glyph(name, self.colors.get(tint, tint), size)
+        return self._icons[key]
+
+    def _label(self, text, role="dim"):
+        label = QLabel(text)
+        label.setObjectName(role)
+        return label
+
+    def _btn(self, label, symbol, callback, role="", tip="", tint="muted"):
+        btn = QPushButton(label)
+        btn.setObjectName(role)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setIconSize(QSize(18, 18))
+        btn.setAccessibleName(tip or label.strip())
+        btn.setToolTip(tip or label.strip())
+        btn.clicked.connect(callback)
+        self._buttons.append((btn, symbol, tint))
+        return btn
+
+    def _set_theme(self):
+        self.colors = DARK if self.dark else LIGHT
+        self._icons = {}
+        self.setStyleSheet(style(self.colors))
+        for btn, symbol, tint in self._buttons:
+            if btn is self.btn_theme:
+                symbol = "sun" if self.dark else "moon"
+                btn.setToolTip("切换到浅色模式" if self.dark else "切换到深色模式")
+            if btn in self.nav:
+                tint = "accent" if btn.isChecked() else "muted"
+            btn.setIcon(QIcon(self.icon_pix(symbol, tint)))
+        self.find_action.setIcon(QIcon(self.icon_pix("search")))
+        self.link_action.setIcon(QIcon(self.icon_pix("link", "accent")))
+        self.empty_icon.setPixmap(self.icon_pix("download", "accent", 42))
+        self.graph.update()
+        self.table.viewport().update()
+
+    def toggle_theme(self):
+        self.dark = not self.dark
+        self._set_theme()
+        self.prefs.setValue("dark", self.dark)
+
+    def _build(self):
+        self._buttons = []
+        self.prefs = QSettings(str(self._queue_file().parent / "appearance.ini"), QSettings.IniFormat)
+        self.dark = self.prefs.value("dark", True, type=bool)
+        self.colors = DARK if self.dark else LIGHT
+        self._icons = {}
         root = QWidget()
+        root.setObjectName("base")
         self.setCentralWidget(root)
-        outer = QVBoxLayout(root)
-        outer.setContentsMargins(16, 14, 16, 12)
-        outer.setSpacing(8)
+        layout = QHBoxLayout(root)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
-        title = QLabel("AeroGet · Fast Multi-Thread Downloader v0.3.0")
-        title.setObjectName("title")
-        outer.addWidget(title)
+        rail = QWidget()
+        rail.setObjectName("rail")
+        rail.setFixedWidth(192)
+        left = QVBoxLayout(rail)
+        left.setContentsMargins(14, 23, 14, 16)
+        left.setSpacing(6)
+        logo = QHBoxLayout()
+        logo.setContentsMargins(6, 0, 1, 0)
+        logo.setSpacing(8)
+        img = QLabel()
+        img.setPixmap(QIcon(str(_ICON_PATH)).pixmap(36, 36))
+        logo.addWidget(img)
+        logo.addWidget(self._label("AeroGet", "brand"))
+        logo.addStretch()
+        left.addLayout(logo)
+        left.addSpacing(28)
+        left.addWidget(self._label("  下载管理", "caption"))
+        left.addSpacing(3)
+        self.nav = []
+        self.badges = []
+        self.section = 0
+        self.views = [
+            ("全部任务", "all", ()),
+            ("下载队列", "download", ("准备", "下载中", "排队")),
+            ("已暂停", "paused", ("已暂停",)),
+            ("已完成", "done", ("完成",)),
+            ("失败与取消", "alert", ("失败", "已取消")),
+        ]
+        for i, (label, icon, _) in enumerate(self.views):
+            btn = self._btn("  " + label, icon, lambda _, j=i: self.select_view(j), "nav")
+            btn.setCheckable(True)
+            btn.setChecked(i == 0)
+            btn.setFixedHeight(43)
+            if i == 4:
+                btn.setToolTip("下载失败或已取消的任务")
+            box = QHBoxLayout(btn)
+            box.setContentsMargins(0, 0, 14, 0)
+            box.addStretch()
+            count = self._label("0", "muted")
+            count.setAttribute(Qt.WA_TransparentForMouseEvents)
+            box.addWidget(count)
+            self.nav.append(btn)
+            self.badges.append(count)
+            left.addWidget(btn)
+        left.addStretch()
+        self.btn_browser = self._btn("  浏览器扩展", "browser", self.do_browser_settings, "nav")
+        self.btn_log = self._btn("  下载日志", "log", self.show_logs, "nav")
+        self.btn_config = self._btn("  下载设置", "settings", self.show_options, "nav")
+        for b in (self.btn_browser, self.btn_log, self.btn_config):
+            left.addWidget(b)
+        left.addSpacing(10)
+        foot = QHBoxLayout()
+        foot.setContentsMargins(11, 0, 10, 0)
+        foot.addWidget(self._label("v0.4.0", "version"))
+        foot.addStretch()
+        self.btn_theme = self._btn("", "sun", self.toggle_theme, tip="切换主题")
+        foot.addWidget(self.btn_theme)
+        left.addLayout(foot)
+        layout.addWidget(rail)
 
-        row1 = QHBoxLayout()
+        body = QVBoxLayout()
+        body.setContentsMargins(26, 20, 26, 12)
+        body.setSpacing(15)
+        layout.addLayout(body, 1)
+        top = QHBoxLayout()
+        self.heading = self._label("全部任务", "title")
+        top.addWidget(self.heading)
+        top.addStretch()
+        self.search = QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText("搜索文件名    Ctrl+F")
+        self.search.setMaximumWidth(245)
+        self.find_action = self.search.addAction(QIcon(), QLineEdit.LeadingPosition)
+        self.search.textChanged.connect(self.filter_all)
+        top.addWidget(self.search)
+        body.addLayout(top)
+        summary = QFrame()
+        summary.setObjectName("card")
+        stats = QHBoxLayout(summary)
+        stats.setSpacing(20)
+        stats.setContentsMargins(22, 15, 22, 15)
+        vel = QVBoxLayout()
+        vel.setSpacing(2)
+        vel.addWidget(self._label("实时下载速度", "dim"))
+        self.speed_label = self._label("0.0", "speed")
+        self.unit_label = self._label("KB/s", "smallblue")
+        num = QHBoxLayout()
+        num.setSpacing(7)
+        num.addWidget(self.speed_label)
+        num.addWidget(self.unit_label, 0, Qt.AlignBaseline)
+        num.addStretch()
+        vel.addLayout(num)
+        self.peak_label = self._label("峰值  0 KB/s", "muted")
+        vel.addWidget(self.peak_label)
+        velocity = QWidget()
+        velocity.setLayout(vel)
+        vel.setContentsMargins(0, 0, 0, 0)
+        velocity.setMinimumWidth(155)
+        stats.addWidget(velocity)
+        curve = QVBoxLayout()
+        curve.setSpacing(2)
+        self.graph = Sparkline(self)
+        self.graph.setToolTip("最近 60 秒所有进行中任务的合计速度")
+        curve.addWidget(self.graph, 1)
+        times = QHBoxLayout()
+        times.addWidget(self._label("60 秒前", "muted"))
+        times.addStretch()
+        times.addWidget(self._label("现在", "muted"))
+        curve.addLayout(times)
+        stats.addLayout(curve, 1)
+        line = QFrame()
+        line.setObjectName("line")
+        line.setFixedWidth(1)
+        line.setFixedHeight(64)
+        stats.addWidget(line)
+        for attr, label in (
+            ("tasks_label", "正在下载"),
+            ("conn_label", "活动连接"),
+            ("done_label", "已完成"),
+        ):
+            group = QVBoxLayout()
+            group.setSpacing(4)
+            group.addStretch()
+            group.addWidget(self._label(label, "dim"), 0, Qt.AlignCenter)
+            value = self._label("0", "number")
+            value.setMinimumWidth(70)
+            value.setAlignment(Qt.AlignCenter)
+            group.addWidget(value)
+            group.addStretch()
+            setattr(self, attr, value)
+            stats.addLayout(group)
+        body.addWidget(summary)
+
+        self._make_options()
+        entry = QHBoxLayout()
+        entry.setSpacing(10)
         self.e_url = QLineEdit()
-        self.e_url.setPlaceholderText("粘贴下载链接（http/https，支持 Range 的站点才能多线程）")
+        self.e_url.setClearButtonEnabled(True)
+        self.e_url.setObjectName("url")
+        self.e_url.setPlaceholderText("粘贴 HTTP / HTTPS 下载链接，按 Enter 开始")
+        self.link_action = self.e_url.addAction(QIcon(), QLineEdit.LeadingPosition)
         self.e_url.returnPressed.connect(self.do_add)
-        btn_add = QPushButton("添加")
-        btn_add.setObjectName("primary")
-        btn_add.clicked.connect(self.do_add)
-        btn_paste = QPushButton("从剪贴板添加")
-        btn_paste.clicked.connect(self.do_paste)
-        row1.addWidget(self.e_url, 1)
-        row1.addWidget(btn_add)
-        row1.addWidget(btn_paste)
-        outer.addLayout(row1)
+        self.btn_paste = self._btn(" 剪贴板", "clipboard", self.do_paste, "secondary", "从剪贴板添加并下载")
+        self.btn_add = self._btn(" 添加下载", "add", self.do_add, "primary", "添加下载", "#FFFFFF")
+        for w in (self.e_url, self.btn_paste, self.btn_add):
+            w.setFixedHeight(44)
+            entry.addWidget(w, 1 if w is self.e_url else 0)
+        body.addLayout(entry)
 
-        row2 = QHBoxLayout()
-        row2.addWidget(QLabel("连接数"))
-        self.sp_conns = QSpinBox()
-        self.sp_conns.setRange(1, 32)
-        self.sp_conns.setValue(32)
-        row2.addWidget(self.sp_conns)
-        row2.addSpacing(10)
-        row2.addWidget(QLabel("同时任务"))
-        self.sp_tasks = QSpinBox()
-        self.sp_tasks.setRange(1, 20)
-        self.sp_tasks.setValue(5)
-        row2.addWidget(self.sp_tasks)
-        row2.addSpacing(10)
-        row2.addWidget(QLabel("代理"))
-        self.e_proxy = QLineEdit()
-        self.e_proxy.setPlaceholderText("如 socks5://127.0.0.1:7890（留空 = 直连）")
-        self.e_proxy.setMinimumWidth(200)
-        row2.addWidget(self.e_proxy, 1)
-        row2.addSpacing(10)
-        row2.addWidget(QLabel("保存到"))
-        self.e_dir = QLineEdit()
-        row2.addWidget(self.e_dir, 1)
-        btn_dir = QPushButton("浏览")
-        btn_dir.clicked.connect(self.do_pick_dir)
-        row2.addWidget(btn_dir)
-        outer.addLayout(row2)
-
-        row3 = QHBoxLayout()
-        self.e_cookie = QLineEdit()
-        self.e_cookie.setPlaceholderText("Cookie（可留空）")
-        self.e_referer = QLineEdit()
-        self.e_referer.setPlaceholderText("Referer（可留空）")
-        self.e_ua = QLineEdit()
-        self.e_ua.setPlaceholderText("User-Agent（可留空）")
-        self.e_headers = QLineEdit()
-        self.e_headers.setPlaceholderText("其他 Header：Key: Value; Key2: Value2")
-        row3.addWidget(self.e_cookie, 1)
-        row3.addWidget(self.e_referer, 1)
-        row3.addWidget(self.e_ua, 1)
-        row3.addWidget(self.e_headers, 1)
-        outer.addLayout(row3)
-
-        row4 = QHBoxLayout()
-        row4.addWidget(QLabel("全局限速 KB/s"))
-        self.sp_limit = QSpinBox()
-        self.sp_limit.setRange(0, 10000000)
-        self.sp_limit.setValue(0)
-        self.sp_limit.valueChanged.connect(self._on_limit_changed)
-        row4.addWidget(self.sp_limit)
-        row4.addSpacing(10)
-        row4.addWidget(QLabel("单任务限速 KB/s"))
-        self.sp_task_limit = QSpinBox()
-        self.sp_task_limit.setRange(0, 10000000)
-        self.sp_task_limit.setValue(0)
-        row4.addWidget(self.sp_task_limit)
-        row4.addSpacing(10)
-        self.e_checksum = QLineEdit()
-        self.e_checksum.setPlaceholderText("SHA256/MD5（可留空）")
-        row4.addWidget(self.e_checksum, 1)
-        self.cb_cat = QCheckBox("按类型分类")
-        self.cb_cat.setChecked(False)
-        row4.addWidget(self.cb_cat)
-        outer.addLayout(row4)
-
-        self.table = QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(["文件", "大小", "进度", "速度", "剩余", "状态", "错误"])
-        self.table.verticalHeader().setVisible(False)
+        self.card = QFrame()
+        self.card.setObjectName("card")
+        queue = QVBoxLayout(self.card)
+        queue.setContentsMargins(1, 1, 1, 10)
+        queue.setSpacing(0)
+        toolbar = QHBoxLayout()
+        toolbar.setContentsMargins(6, 8, 6, 8)
+        toolbar.setSpacing(0)
+        self.btn_start = self._btn("全部开始", "play", self.do_start_all, tint="accent")
+        self.btn_pause = self._btn("全部暂停", "pause", self.do_pause_all)
+        self.btn_resume = self._btn("继续", "play", self.toggle_selected, tip="暂停或继续所选任务")
+        self.btn_retry = self._btn("重试", "retry", self.do_retry_selected, tip="重试所选任务")
+        self.btn_cancel = self._btn("取消", "cancel", self.confirm_cancel, tip="取消所选任务并删除临时文件")
+        self.btn_remove = self._btn("移除", "trash", self.confirm_remove, "danger", "从列表移除所选任务")
+        self.btn_open_task = self._btn("定位文件", "folder", self.do_open_selected_dir)
+        self.btn_detail = self._btn("详情", "info", self.show_selected)
+        for b in (self.btn_start, self.btn_pause):
+            toolbar.addWidget(b)
+        bar = QFrame()
+        bar.setObjectName("line")
+        bar.setFixedSize(1, 18)
+        toolbar.addSpacing(8)
+        toolbar.addWidget(bar)
+        toolbar.addSpacing(8)
+        for b in (self.btn_resume, self.btn_retry, self.btn_cancel, self.btn_remove):
+            toolbar.addWidget(b)
+        toolbar.addStretch()
+        toolbar.addWidget(self.btn_detail)
+        toolbar.addWidget(self.btn_open_task)
+        queue.addLayout(toolbar)
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["  文件名称", "大小", "下载进度", "速度", "剩余时间", "状态"])
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(58)
+        self.table.setShowGrid(False)
+        self.table.setMouseTracking(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.cellDoubleClicked.connect(self.do_detail)
-        self.table.setItemDelegateForColumn(2, ProgressDelegate(self.table))
+        self.table.itemSelectionChanged.connect(self.update_buttons)
+        self.table.setItemDelegate(CellDelegate(self))
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.context_menu)
         hh = self.table.horizontalHeader()
+        hh.setDefaultAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        hh.setMinimumSectionSize(65)
+        hh.setFixedHeight(38)
         hh.setSectionResizeMode(0, QHeaderView.Stretch)
-        for c, width in ((1, 96), (2, 180), (3, 110), (4, 84), (5, 92)):
-            hh.setSectionResizeMode(c, QHeaderView.Fixed)
-            self.table.setColumnWidth(c, width)
-        hh.setSectionResizeMode(6, QHeaderView.Stretch)
-        outer.addWidget(self.table, 1)
-
-        row5 = QHBoxLayout()
-        self.btn_start = QPushButton("开始全部")
-        self.btn_start.setObjectName("primary")
-        self.btn_start.clicked.connect(self.do_start_all)
-        self.btn_pause = QPushButton("暂停全部")
-        self.btn_pause.clicked.connect(self.do_pause_all)
-        self.btn_resume = QPushButton("继续全部")
-        self.btn_resume.clicked.connect(self.do_resume_all)
-        self.btn_cancel = QPushButton("取消选中")
-        self.btn_cancel.clicked.connect(self.do_cancel_selected)
-        self.btn_retry = QPushButton("重试选中")
-        self.btn_retry.clicked.connect(self.do_retry_selected)
-        self.btn_remove = QPushButton("移除选中")
-        self.btn_remove.setObjectName("danger")
-        self.btn_remove.clicked.connect(self.do_remove)
-        self.btn_open = QPushButton("打开目录")
-        self.btn_open.clicked.connect(self.do_open_dir)
-        self.btn_open_task = QPushButton("打开选中文件夹")
-        self.btn_open_task.clicked.connect(self.do_open_selected_dir)
-        self.btn_browser = QPushButton("浏览器扩展")
-        self.btn_browser.clicked.connect(self.do_browser_settings)
-        for b in (self.btn_start, self.btn_pause, self.btn_resume, self.btn_cancel, self.btn_retry, self.btn_remove):
-            row5.addWidget(b)
-        row5.addStretch(1)
-        row5.addWidget(self.btn_browser)
-        row5.addWidget(self.btn_open_task)
-        row5.addWidget(self.btn_open)
-        outer.addLayout(row5)
-
+        for col, width in ((1, 98), (2, 174), (3, 116), (4, 92), (5, 99)):
+            self.table.setColumnWidth(col, width)
+        queue.addWidget(self.table, 1)
+        self.empty = QWidget(self.table.viewport())
+        self.empty.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.table.viewport().installEventFilter(self)
+        place = QVBoxLayout(self.empty)
+        place.setContentsMargins(0, 0, 0, 0)
+        place.setSpacing(9)
+        place.addStretch()
+        self.empty_icon = QLabel()
+        self.empty_text = self._label("还没有下载任务", "strong")
+        self.empty_hint = self._label("在上方粘贴链接，或把链接拖到窗口中", "dim")
+        for v in (self.empty_icon, self.empty_text, self.empty_hint):
+            place.addWidget(v, 0, Qt.AlignCenter)
+        place.addStretch()
+        body.addWidget(self.card, 1)
+        bottom = QHBoxLayout()
+        self.btn_open = self._btn("", "folder", self.do_open_dir, "path", "打开保存目录")
+        self.btn_open.setMaximumWidth(440)
+        self.e_dir.textChanged.connect(self.update_path)
+        bottom.addWidget(self.btn_open)
+        bottom.addStretch()
+        self.bottom_note = self._label("", "muted")
+        bottom.addWidget(self.bottom_note)
+        body.addLayout(bottom)
+        self.logs = QDialog(self)
+        self.logs.setWindowTitle("下载日志")
+        self.logs.resize(760, 420)
+        log_layout = QVBoxLayout(self.logs)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setFixedHeight(130)
-        outer.addWidget(self.log)
+        self.log.setMaximumBlockCount(1000)
+        log_layout.addWidget(self.log)
+        self.setAcceptDrops(True)
+        for seq, act in (
+            ("Ctrl+F", self.search.setFocus),
+            ("Ctrl+L", self.e_url.setFocus),
+            ("Delete", self.confirm_remove),
+        ):
+            key = QShortcut(QKeySequence(seq), self.table if seq == "Delete" else self)
+            if seq == "Delete":
+                key.setContext(Qt.WidgetShortcut)
+            key.activated.connect(act)
+        self._set_theme()
+        self.update_buttons()
+        self.e_url.setFocus()
+
+    def _make_options(self):
+        self.options = QDialog(self)
+        self.options.setWindowTitle("下载设置")
+        self.options.resize(640, 480)
+        box = QVBoxLayout(self.options)
+        box.setSpacing(15)
+        box.setContentsMargins(24, 22, 24, 22)
+        box.addWidget(self._label("下载设置", "title"))
+        form = QGridLayout()
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(12)
+        box.addLayout(form)
+        self.e_dir = QLineEdit()
+        self.e_proxy = QLineEdit()
+        self.e_proxy.setPlaceholderText("SOCKS5 地址，留空时直连")
+        pick = self._btn("浏览", "folder", self.do_pick_dir, "secondary")
+        form.addWidget(QLabel("保存到"), 0, 0)
+        form.addWidget(self.e_dir, 0, 1, 1, 3)
+        form.addWidget(pick, 0, 4)
+        form.addWidget(QLabel("代理"), 1, 0)
+        form.addWidget(self.e_proxy, 1, 1, 1, 4)
+        self.sp_conns = QSpinBox()
+        self.sp_tasks = QSpinBox()
+        self.sp_limit = QSpinBox()
+        self.sp_task_limit = QSpinBox()
+        self.sp_conns.setToolTip("每个任务的并发上限。实际连接数由下载引擎动态调整。")
+        for index, (label, w, minimum, maximum, value) in enumerate(
+            (
+                ("连接上限", self.sp_conns, 1, 32, 32),
+                ("同时任务", self.sp_tasks, 1, 20, 5),
+                ("全局限速", self.sp_limit, 0, 10_000_000, 0),
+                ("单任务限速", self.sp_task_limit, 0, 10_000_000, 0),
+            )
+        ):
+            w.setRange(minimum, maximum)
+            w.setValue(value)
+            if minimum == 0:
+                w.setSpecialValueText("不限速")
+                w.setSuffix(" KB/s")
+            r, col = 2 + index // 2, (index % 2) * 2
+            form.addWidget(QLabel(label), r, col)
+            w.setButtonSymbols(QSpinBox.NoButtons)
+            w.setAlignment(Qt.AlignCenter)
+            controls = QHBoxLayout()
+            controls.setSpacing(4)
+            for symbol, handler in (("−", w.stepDown), ("+", w.stepUp)):
+                step = QPushButton(symbol)
+                step.setObjectName("step")
+                step.setFixedSize(28, 34)
+                step.setAutoRepeat(True)
+                step.setAutoDefault(False)
+                step.clicked.connect(handler)
+                controls.addWidget(step)
+                if symbol == "−":
+                    controls.addWidget(w, 1)
+            form.addLayout(controls, r, col + 1, 1, 2 if col else 1)
+        self.sp_limit.valueChanged.connect(self._on_limit_changed)
+        self.cb_cat = QCheckBox("按文件类型自动分类")
+        form.addWidget(self.cb_cat, 4, 1, 1, 4)
+        box.addWidget(self._label("新任务的请求头与校验", "strong"))
+        extra = QGridLayout()
+        self.e_cookie, self.e_referer, self.e_ua, self.e_headers, self.e_checksum = (
+            QLineEdit() for _ in range(5)
+        )
+        self.e_cookie.setEchoMode(QLineEdit.Password)
+        self.e_headers.setEchoMode(QLineEdit.PasswordEchoOnEdit)
+        for i, (edit, tip) in enumerate(
+            (
+                (self.e_cookie, "Cookie"),
+                (self.e_referer, "Referer"),
+                (self.e_ua, "User-Agent"),
+                (self.e_headers, "其他请求头  Key: Value"),
+                (self.e_checksum, "SHA-256 或 MD5 校验值"),
+            )
+        ):
+            edit.setPlaceholderText(tip)
+            extra.addWidget(edit, i // 2, i % 2, 1, 2 if i == 4 else 1)
+        box.addLayout(extra)
+        note = self._label("新任务沿用当前设置。请求头会随任务保存在本机队列中。", "muted")
+        note.setWordWrap(True)
+        box.addWidget(note)
+        row = QHBoxLayout()
+        row.addWidget(self._label("设置对本次运行生效", "muted"))
+        row.addStretch()
+        done = QPushButton("完成")
+        done.setObjectName("primary")
+        done.clicked.connect(self.options.accept)
+        row.addWidget(done)
+        box.addLayout(row)
+
+    def show_options(self):
+        self.options.exec()
+        self.update_path()
+        if any(t.atask is not None for t in self.items):
+            self._schedule()
+
+    def show_logs(self):
+        self.logs.show()
+        self.logs.raise_()
+
+    def update_path(self):
+        path = self.e_dir.text().strip() or str(self.download_dir)
+        elided = self.btn_open.fontMetrics().elidedText(path, Qt.ElideMiddle, min(380, self.width() // 3))
+        self.btn_open.setText("  " + elided)
+        self.btn_open.setToolTip("打开保存目录\n" + path)
+        self.bottom_note.setText(
+            f"自适应 · 每任务最多 {self.sp_conns.value()} 路    /    同时 {self.sp_tasks.value()} 个任务"
+        )
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize and hasattr(self, "empty") and obj == self.table.viewport():
+            self.empty.setGeometry(obj.rect())
+        return super().eventFilter(obj, event)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().text().strip().startswith(("http://", "https://")):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        url = event.mimeData().text().splitlines()[0].strip()
+        if url.startswith(("http://", "https://")):
+            self.e_url.setText(url)
+            self.e_url.setFocus()
+            event.acceptProposedAction()
+
+    def select_view(self, index):
+        self.section = index
+        self.heading.setText(self.views[index][0])
+        for i, b in enumerate(self.nav):
+            b.setChecked(i == index)
+            b.setIcon(QIcon(self.icon_pix(self.views[i][1], "accent" if i == index else "muted")))
+        self.filter_all()
+
+    def filter_row(self, row):
+        it = self.items[row]
+        group = self.views[self.section][2]
+        hide = bool(
+            (group and it.status not in group)
+            or self.search.text().strip().casefold() not in it.dest.name.casefold()
+        )
+        if self.table.isRowHidden(row) != hide:
+            self.table.setRowHidden(row, hide)
+
+    def filter_all(self):
+        self.table.clearSelection()
+        for row in range(len(self.items)):
+            self.filter_row(row)
+        self.update_buttons()
+        self.summary()
+
+    def summary(self, tick=False):
+        counts = Counter(it.status for it in self.items)
+        live = [it for it in self.items if it.status in ("准备", "下载中")]
+        for i, (_, _, states) in enumerate(self.views):
+            n = len(self.items) if not i else sum(counts[s] for s in states)
+            self.badges[i].setText(str(n))
+        self.tasks_label.setText(str(len(live)))
+        self.done_label.setText(str(counts["完成"]))
+        self.conn_label.setText(str(sum(x.task.connections for x in live if x.task)))
+        speed = sum(it.speed for it in live)
+        if tick:
+            self.graph.sample(speed)
+        value, unit = fmt_speed(speed).split() if speed else ("0.0", "KB/s")
+        self.speed_label.setText(value)
+        self.unit_label.setText(unit)
+        self.peak_label.setText(
+            "近 60 秒峰值  " + (fmt_speed(max(self.graph.values)) if max(self.graph.values) else "0 KB/s")
+        )
+        show = not self.table.rowCount() or not any(
+            not self.table.isRowHidden(i) for i in range(self.table.rowCount())
+        )
+        self.empty.setVisible(show)
+        if show:
+            if self.search.text().strip():
+                self.empty_text.setText("没有匹配的文件")
+                self.empty_hint.setText("换个关键词，或清空搜索框")
+            elif self.section:
+                self.empty_text.setText("这一分类暂无任务")
+                self.empty_hint.setText("点击左侧「全部任务」查看完整列表")
+            else:
+                self.empty_text.setText("还没有下载任务")
+                self.empty_hint.setText("在上方粘贴链接，或把链接拖到窗口中")
+        self.btn_start.setEnabled(any(counts[s] for s in ("排队", "已暂停", "失败", "已取消")))
+        self.btn_pause.setEnabled(bool(live or counts["排队"]))
+        self.update_buttons()
+
+    def update_buttons(self):
+        rows = self._selected_rows()
+        selected = [self.items[r] for r in rows if r < len(self.items)]
+        active = any(it.status in ("准备", "下载中", "排队") for it in selected)
+        self.btn_resume.setText("暂停" if active else "继续")
+        self.btn_resume.setIcon(QIcon(self.icon_pix("pause" if active else "play")))
+        self.btn_resume.setEnabled(
+            active or any(it.status == "已暂停" and it.atask is None for it in selected)
+        )
+        self.btn_retry.setEnabled(
+            any(it.status in ("失败", "已取消") and it.atask is None for it in selected)
+        )
+        self.btn_cancel.setEnabled(any(it.status not in ("完成", "已取消") for it in selected))
+        for btn in (self.btn_remove, self.btn_detail, self.btn_open_task):
+            btn.setEnabled(bool(selected))
+
+    def toggle_selected(self):
+        indices = self._selected_rows()
+        if any(self.items[r].status in ("准备", "下载中", "排队") for r in indices):
+            self._pause_rows(indices)
+        else:
+            for r in indices:
+                it = self.items[r]
+                if it.status == "已暂停" and it.atask is None:
+                    it.status = "排队"
+                    it.task = None
+                    self._refresh_row(r)
+        self._schedule()
+        self._save_queue()
+
+    def confirm_cancel(self):
+        if (
+            self._selected_rows()
+            and QMessageBox.question(
+                self,
+                "取消下载",
+                "取消选中的下载并删除对应的临时文件？已完成的文件会保留。",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            == QMessageBox.Yes
+        ):
+            self.do_cancel_selected()
+
+    def confirm_remove(self):
+        if (
+            self._selected_rows()
+            and QMessageBox.question(
+                self,
+                "移除任务",
+                "从列表移除所选任务？未完成的临时文件会删除，已下载的文件会保留。",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            == QMessageBox.Yes
+        ):
+            self.do_remove()
+
+    def context_menu(self, point):
+        if not self.table.indexAt(point).isValid():
+            return
+        menu = QMenu(self)
+        for button in (
+            self.btn_resume,
+            self.btn_retry,
+            self.btn_detail,
+            self.btn_open_task,
+            self.btn_cancel,
+            self.btn_remove,
+        ):
+            action = menu.addAction(button.icon(), button.text())
+            action.setEnabled(button.isEnabled())
+            action.triggered.connect(button.click)
+        menu.exec(self.table.viewport().mapToGlobal(point))
+
+    def show_selected(self):
+        if self._selected_rows():
+            self.do_detail(self._selected_rows()[0], 0)
 
     # ---------- queue persistence ----------
     def _queue_file(self) -> Path:
@@ -365,7 +785,11 @@ class MainWindow(QMainWindow):
             return
         try:
             data = json.loads(p.read_text("utf-8-sig"))
-        except Exception:  # noqa: BLE001
+            if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+                raise ValueError("队列结构不正确")
+        except (OSError, ValueError) as exc:
+            self._queue_read_error = True
+            self._log(f"旧队列读取失败，保留原文件，本次队列将另存为 queue-recovery.json。{exc}")
             return
         for rec in data.get("items", []):
             try:
@@ -387,45 +811,55 @@ class MainWindow(QMainWindow):
                 self.items.append(item)
                 self.table.insertRow(len(self.items) - 1)
                 self._refresh_row(len(self.items) - 1)
-            except Exception:  # noqa: BLE001
-                continue
+            except (AttributeError, KeyError, TypeError, ValueError, OSError):
+                self._queue_read_error = True
+                self._log("发现无法加载的记录，保留原文件，本次队列另存为 queue-recovery.json。")
 
     def _restore_progress(self, item: Item) -> None:
         try:
             state = item.dest.with_name(item.dest.name + ".idmstate")
             part = item.dest.with_name(item.dest.name + ".part")
-            if state.exists():
+            if item.status == "完成" and item.dest.is_file():
+                item.done = item.total = item.dest.stat().st_size
+            elif state.exists():
                 data = json.loads(state.read_text("utf-8-sig"))
                 item.total = int(data.get("size", 0))
                 item.done = sum(int(b) - int(a) + 1 for a, b in data.get("done", []))
             elif part.exists():
                 item.done = part.stat().st_size
-                item.total = item.done
+                item.total = 0
         except Exception:  # noqa: BLE001
             pass
 
     def _save_queue(self) -> None:
         try:
             p = self._queue_file()
+            if self._queue_read_error:
+                p = p.with_name("queue-recovery.json")
             p.parent.mkdir(parents=True, exist_ok=True)
             items = []
             for it in self.items:
-                items.append({
-                    "url": it.url,
-                    "dest": str(it.dest),
-                    "conns": it.conns,
-                    "proxy": it.proxy,
-                    "headers": it.headers,
-                    "checksum": it.checksum,
-                    "limit_kb": it.limit_kb,
-                    "status": it.status,
-                    "error": it.error,
-                })
+                items.append(
+                    {
+                        "url": it.url,
+                        "dest": str(it.dest),
+                        "conns": it.conns,
+                        "proxy": it.proxy,
+                        "headers": it.headers,
+                        "checksum": it.checksum,
+                        "limit_kb": it.limit_kb,
+                        "status": it.status,
+                        "error": it.error,
+                    }
+                )
+            if items == self._saved:
+                return
             tmp = p.with_suffix(".tmp")
             tmp.write_text(json.dumps({"items": items}, ensure_ascii=False, indent=1), "utf-8")
             os.replace(tmp, p)
-        except Exception:  # noqa: BLE001
-            pass
+            self._saved = items
+        except (OSError, TypeError, ValueError) as exc:
+            self._log(f"保存队列失败：{exc}")
 
     # ---------- helpers ----------
     def _log(self, text: str) -> None:
@@ -433,7 +867,11 @@ class MainWindow(QMainWindow):
 
     def _unique_for_items(self, dest: Path) -> Path:
         def used(cand: Path) -> bool:
-            if cand.exists() or cand.with_name(cand.name + ".part").exists() or cand.with_name(cand.name + ".idmstate").exists():
+            if (
+                cand.exists()
+                or cand.with_name(cand.name + ".part").exists()
+                or cand.with_name(cand.name + ".idmstate").exists()
+            ):
                 return True
             return any(it.dest == cand for it in self.items)
 
@@ -474,27 +912,33 @@ class MainWindow(QMainWindow):
         if it.task is not None and it.task.dest != it.dest:
             it.dest = it.task.dest
         name = it.dest.name
-        pct = (it.done * 100.0 / it.total) if it.total else 0.0
-        eta = ((it.total - it.done) / it.speed) if (it.speed and it.total and it.done < it.total) else 0
-        vals = [
+        eta = (it.total - it.done) / it.speed if it.speed and it.total > it.done else 0
+        vals = (
             name,
-            fmt_bytes(it.total) if it.total else "-",
-            "",
-            fmt_speed(it.speed) if it.status == "下载中" else "-",
-            fmt_eta(eta),
+            fmt_bytes(it.total) if it.total or it.status == "完成" else "—",
+            "—",
+            fmt_speed(it.speed) if it.status == "下载中" else "—",
+            fmt_eta(eta) if eta else "—",
             it.status,
-            it.error,
-        ]
+        )
         for c, v in enumerate(vals):
             cell = self.table.item(row, c)
             if cell is None:
                 cell = QTableWidgetItem(v)
                 self.table.setItem(row, c, cell)
-            else:
+            elif cell.text() != v:
                 cell.setText(v)
-        pcell = self.table.item(row, 2)
-        if pcell is not None:
-            pcell.setData(Qt.UserRole, (it.done / it.total) if it.total else None)
+            if c == 0:
+                cell.setData(Qt.UserRole, _category(name))
+                cell.setToolTip(str(it.dest))
+            elif c == 2:
+                cell.setData(
+                    Qt.UserRole, 1.0 if it.status == "完成" else (it.done / it.total if it.total else None)
+                )
+                cell.setToolTip(fmt_bytes(it.done) + " / " + (fmt_bytes(it.total) if it.total else "未知"))
+            elif c == 5:
+                cell.setToolTip(it.error or it.status)
+        self.filter_row(row)
 
     # ---------- actions ----------
     def do_pick_dir(self) -> None:
@@ -541,7 +985,7 @@ class MainWindow(QMainWindow):
         return fut.result(timeout=10)
 
     def _on_external_add(self, payload: dict, fut: Future) -> None:
-        if fut.done():
+        if fut.done() or self._closing:
             return
         try:
             url = str(payload.get("url") or "").strip()
@@ -559,7 +1003,9 @@ class MainWindow(QMainWindow):
             dest = self._unique_for_items(base / name)
             headers = self._parse_headers()
             page_url = payload.get("page_url")
-            if isinstance(page_url, str) and (page_url.startswith("http://") or page_url.startswith("https://")):
+            if isinstance(page_url, str) and (
+                page_url.startswith("http://") or page_url.startswith("https://")
+            ):
                 headers["Referer"] = page_url
             user_agent = payload.get("user_agent")
             if isinstance(user_agent, str) and user_agent.strip():
@@ -577,7 +1023,7 @@ class MainWindow(QMainWindow):
             self.items.append(item)
             self.table.insertRow(len(self.items) - 1)
             self._refresh_row(len(self.items) - 1)
-            self._log(f"浏览器添加：{name}  ← {url[:90]}")
+            self._log(f"浏览器添加：{name}")
             self._save_queue()
             self._schedule()
             fut.set_result({"ok": True, "id": len(self.items), "status": "queued"})
@@ -589,7 +1035,9 @@ class MainWindow(QMainWindow):
         dlg.setWindowTitle("浏览器扩展（Edge）")
         dlg.resize(600, 380)
         layout = QVBoxLayout(dlg)
-        layout.addWidget(QLabel("AeroGet 本地接收服务只在 AeroGet 运行时监听 127.0.0.1，不是独立后台服务。"))
+        layout.addWidget(
+            QLabel("AeroGet 本地接收服务只在 AeroGet 运行时监听 127.0.0.1，不是独立后台服务。")
+        )
         if self.api_server is not None and self.api_server.port:
             layout.addWidget(QLabel(f"状态：运行中，端口 {self.api_server.port}"))
         else:
@@ -600,6 +1048,7 @@ class MainWindow(QMainWindow):
         row.addWidget(QLabel("Token"))
         e_token = QLineEdit(self.api_token)
         e_token.setReadOnly(True)
+        e_token.setEchoMode(QLineEdit.Password)
         row.addWidget(e_token, 1)
         btn_copy = QPushButton("复制 Token")
 
@@ -611,13 +1060,15 @@ class MainWindow(QMainWindow):
         row.addWidget(btn_copy)
         layout.addLayout(row)
 
-        layout.addWidget(QLabel(
-            "安装步骤：\n"
-            "1. 在 Edge 打开 edge://extensions，开启“开发人员模式”\n"
-            f"2. 点“加载已解压的扩展”，选择 {Path(__file__).resolve().parent / 'extension'} 文件夹\n"
-            "3. 打开扩展选项，填入上面的端口和 Token，点“测试连接”\n"
-            "4. 网页上右键链接、图片、视频或音频 → “用 AeroGet 下载”"
-        ))
+        layout.addWidget(
+            QLabel(
+                "安装步骤：\n"
+                "1. 在 Edge 打开 edge://extensions，开启“开发人员模式”\n"
+                f"2. 点“加载已解压的扩展”，选择 {Path(__file__).resolve().parent / 'extension'} 文件夹\n"
+                "3. 打开扩展选项，填入上面的端口和 Token，点“测试连接”\n"
+                "4. 网页上右键链接、图片、视频或音频 → “用 AeroGet 下载”"
+            )
+        )
         layout.addStretch(1)
         btn_close = QPushButton("关闭")
         btn_close.clicked.connect(dlg.accept)
@@ -626,7 +1077,11 @@ class MainWindow(QMainWindow):
 
     def do_add(self) -> None:
         url = self.e_url.text().strip()
-        if not url.startswith("http"):
+        try:
+            valid = url.startswith(("http://", "https://")) and urlsplit(url).hostname
+        except ValueError:
+            valid = False
+        if not valid:
             QMessageBox.warning(self, "提示", "请填写 http/https 链接")
             return
         name = safe_filename(unquote(urlsplit(url).path.rsplit("/", 1)[-1]) or "download.bin")
@@ -648,19 +1103,24 @@ class MainWindow(QMainWindow):
         self.table.insertRow(len(self.items) - 1)
         self._refresh_row(len(self.items) - 1)
         self.e_url.clear()
-        self._log(f"添加：{name}  ← {url[:90]}")
+        self._log(f"添加：{name}")
+        self.search.clear()
+        self.select_view(0)
         self._save_queue()
         self._schedule()
 
     def _schedule(self) -> None:
+        if self._closing:
+            return
         max_tasks = self.sp_tasks.value()
-        running = sum(1 for it in self.items if it.atask is not None and it.status in ("准备", "下载中"))
+        running = sum(1 for it in self.items if it.atask is not None)
         for row, it in enumerate(self.items):
             if running >= max_tasks:
                 break
             if it.status == "排队" and it.atask is None:
                 self._start(row)
                 running += 1
+        self.summary()
 
     def _start(self, row: int) -> None:
         item = self.items[row]
@@ -674,7 +1134,7 @@ class MainWindow(QMainWindow):
         limiter = RateLimiter(item.limit_kb * 1024.0) if item.limit_kb > 0 else self.global_limiter
 
         def progress(done: int, total: int, speed: float) -> None:
-            self.bridge.progress.emit(row, done, total, speed)
+            self.bridge.progress.emit(item, done, total, speed)
 
         def log_msg(msg: str) -> None:
             self.bridge.log.emit(f"[{item.dest.name}] {msg}")
@@ -689,16 +1149,15 @@ class MainWindow(QMainWindow):
             log=log_msg,
             checksum=item.checksum,
             limiter=limiter,
-            renamed=lambda p: self.bridge.renamed.emit(row, str(p)),
+            renamed=lambda p: self.bridge.renamed.emit(item, str(p)),
         )
         item.task = task
 
         async def run() -> None:
             try:
                 await task.run()
-                item.dest = task.dest
-                self.bridge.state.emit(row, "完成", "")
-                self.bridge.log.emit(f"完成：{item.dest}")
+                self.bridge.state.emit(item, "完成", "")
+                self.bridge.log.emit(f"完成：{task.dest}")
             except asyncio.CancelledError:
                 if item.delete_on_cancel:
                     try:
@@ -706,21 +1165,22 @@ class MainWindow(QMainWindow):
                         task.state_path.unlink(missing_ok=True)
                     except Exception:  # noqa: BLE001
                         pass
-                    self.bridge.state.emit(row, "已取消", "")
+                    self.bridge.state.emit(item, "已取消", "")
                 elif item.status == "已暂停":
-                    self.bridge.state.emit(row, "已暂停", "")
+                    self.bridge.state.emit(item, "已暂停", "")
                 else:
-                    self.bridge.state.emit(row, "已取消", "")
+                    self.bridge.state.emit(item, "已取消", "")
             except Exception as e:  # noqa: BLE001
-                self.bridge.state.emit(row, "失败", f"{type(e).__name__}: {e}")
+                self.bridge.state.emit(item, "失败", f"{type(e).__name__}: {e}")
                 self.bridge.log.emit(f"失败：{item.dest.name} → {e}")
 
         item.atask = self.runner.submit(run())
 
-    def _on_progress(self, row: int, done, total, speed: float) -> None:
-        if row >= len(self.items):
+    def _on_progress(self, item: Item, done, total, speed: float) -> None:
+        if item not in self.items:
             return
-        it = self.items[row]
+        row = self.items.index(item)
+        it = item
         it.done = int(done)
         it.total = int(total)
         it.speed = float(speed)
@@ -729,12 +1189,18 @@ class MainWindow(QMainWindow):
                 it.status = "下载中"
         self._refresh_row(row)
 
-    def _on_state(self, row: int, status: str, err: str) -> None:
-        if row >= len(self.items):
+    def _on_state(self, item: Item, status: str, err: str) -> None:
+        if item not in self.items:
             return
-        it = self.items[row]
+        row = self.items.index(item)
+        it = item
         it.status = status
         it.error = err
+        if it.task is not None:
+            it.total = it.task.size
+            it.done = it.task.done_bytes
+        if status == "已取消":
+            it.done = it.total = 0
         if status == "完成" and it.total:
             it.done = it.total
             it.speed = 0.0
@@ -746,9 +1212,10 @@ class MainWindow(QMainWindow):
         if status in ("完成", "失败", "已取消", "已暂停"):
             self._schedule()
 
-    def _on_renamed(self, row: int, dest: str) -> None:
-        if row < 0 or row >= len(self.items):
+    def _on_renamed(self, item: Item, dest: str) -> None:
+        if item not in self.items:
             return
+        row = self.items.index(item)
         self.items[row].dest = Path(dest)
         self._refresh_row(row)
         self._log(f"文件名已更新：{Path(dest).name}")
@@ -764,7 +1231,11 @@ class MainWindow(QMainWindow):
         self._schedule()
 
     def do_pause_all(self) -> None:
-        for row, it in enumerate(self.items):
+        self._pause_rows(range(len(self.items)))
+
+    def _pause_rows(self, rows):
+        for row in rows:
+            it = self.items[row]
             if it.atask is not None:
                 it.status = "已暂停"
                 if it.task is not None:
@@ -775,6 +1246,7 @@ class MainWindow(QMainWindow):
                 it.status = "已暂停"
                 self._refresh_row(row)
         self._save_queue()
+        self.summary()
 
     def do_resume_all(self) -> None:
         for row, it in enumerate(self.items):
@@ -787,7 +1259,14 @@ class MainWindow(QMainWindow):
         self._schedule()
 
     def _selected_rows(self) -> list[int]:
-        return sorted({idx.row() for idx in self.table.selectedIndexes()}, reverse=True)
+        return sorted(
+            {
+                idx.row()
+                for idx in self.table.selectionModel().selectedRows()
+                if not self.table.isRowHidden(idx.row())
+            },
+            reverse=True,
+        )
 
     def do_cancel_selected(self) -> None:
         for row in self._selected_rows():
@@ -796,6 +1275,7 @@ class MainWindow(QMainWindow):
                 continue
             it.delete_on_cancel = True
             it.status = "已取消"
+            it.done = it.total = 0
             if it.task is not None:
                 it.task.pause()
             if it.atask is not None:
@@ -808,6 +1288,7 @@ class MainWindow(QMainWindow):
                     pass
             self._refresh_row(row)
         self._save_queue()
+        self.summary()
 
     def do_retry_selected(self) -> None:
         for row in self._selected_rows():
@@ -839,39 +1320,98 @@ class MainWindow(QMainWindow):
         self._save_queue()
         self._schedule()
 
-    def do_detail(self, row: int, _col: int) -> None:
-        if row < 0 or row >= len(self.items):
+    def do_detail(self, row: int, _col: int):
+        if not 0 <= row < len(self.items):
             return
         it = self.items[row]
-        eta = ((it.total - it.done) / it.speed) if (it.speed and it.total and it.done < it.total) else 0
-        text = (
-            f"URL: {it.url}\n"
-            f"文件: {it.dest}\n"
-            f"状态: {it.status}\n"
-            f"连接数: {it.conns}\n"
-            f"代理: {it.proxy or '直连'}\n"
-            f"已下载/总大小: {fmt_bytes(it.done)} / {fmt_bytes(it.total)}\n"
-            f"速度: {fmt_speed(it.speed)}\n"
-            f"剩余: {fmt_eta(eta)}\n"
-            f"请求头: {it.headers}\n"
-            f"校验: {it.checksum or '无'}\n"
-            f"错误: {it.error or '-'}"
-        )
-        QMessageBox.information(self, "任务详情", text)
+        dlg = QDialog(self)
+        dlg.resize(610, 460)
+        dlg.setWindowTitle("任务详情")
+        box = QVBoxLayout(dlg)
+        box.setContentsMargins(20, 18, 20, 18)
+        box.setSpacing(10)
+        name = self._label("", "strong")
+        info = self._label("", "dim")
+        info.setWordWrap(True)
+        path = QLineEdit(str(it.dest))
+        path.setReadOnly(True)
+        url = QLineEdit(it.url)
+        url.setReadOnly(True)
+        message = self._label("", "dim")
+        message.setWordWrap(True)
+        message.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        for label in (name, info, message):
+            label.setTextFormat(Qt.PlainText)
+        for w in (name, info, path, url, message):
+            box.addWidget(w)
+        header = self._label("当前分段", "strong")
+        box.addWidget(header)
+        listview = QTableWidget(0, 4)
+        listview.verticalHeader().hide()
+        listview.setShowGrid(False)
+        listview.setHorizontalHeaderLabels(["连接", "本段已下载", "本段大小", "本段均速"])
+        listview.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        listview.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        listview.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        listview.verticalHeader().setDefaultSectionSize(34)
+        box.addWidget(listview, 1)
 
-    def closeEvent(self, event) -> None:  # noqa: N802
+        def refresh():
+            name.setText(
+                name.fontMetrics().elidedText(it.dest.name, Qt.ElideMiddle, max(450, dlg.width() - 40))
+            )
+            if str(it.dest) != path.text():
+                path.setText(str(it.dest))
+            active = it.task.connections if it.task else 0
+            lanes = it.task.lanes if it.task else ()
+            info.setText(
+                f"{it.status}    {fmt_bytes(it.done)} / {fmt_bytes(it.total) if it.total else '未知'}"
+                f"    {fmt_speed(it.speed)}    活动连接 {active} / {it.conns}"
+            )
+            message.setText(
+                it.error or f"网络  {'SOCKS5' if it.proxy else '直连'}     校验  {it.checksum or '未设置'}"
+            )
+            header.setText(
+                "当前分段"
+                if lanes
+                else ("单连接传输" if active and not it.task.range_ok else "暂无活动分段")
+            )
+            listview.setRowCount(len(lanes))
+            for r, (number, received, length, speed) in enumerate(lanes):
+                for c, value in enumerate(
+                    (f"#{number:02}", fmt_bytes(received), fmt_bytes(length), fmt_speed(speed))
+                ):
+                    listview.setItem(r, c, QTableWidgetItem(value))
+
+        timer = QTimer(dlg)
+        timer.timeout.connect(refresh)
+        timer.start(500)
+        refresh()
+        dlg.exec()
+        timer.stop()
+        dlg.deleteLater()
+
+    def closeEvent(self, event):
+        self._timer.stop()
+        self._pulse.stop()
+        self._closing = True
+        if self.api_server is not None:
+            self.api_server.stop()
         for it in self.items:
             if it.atask is not None:
-                if it.task is not None:
+                if it.task:
                     it.task.pause()
+                if not it.delete_on_cancel:
+                    it.status = "已暂停"
                 it.atask.cancel()
-        self._save_queue()
-        if self.api_server is not None:
-            try:
-                self.api_server.stop()
-            except Exception:  # noqa: BLE001
-                pass
         self.runner.stop()
+        # 等待网络协程写完 .idmstate，再销毁 Qt 接收对象。
+        self.runner.wait()
+        QCoreApplication.sendPostedEvents(self, QEvent.MetaCall)
+        for it in self.items:
+            if it.task:
+                it.dest = it.task.dest
+        self._save_queue()
         super().closeEvent(event)
 
 
@@ -884,7 +1424,7 @@ def main() -> int:
         except Exception:  # noqa: BLE001
             pass
     app = QApplication.instance() or QApplication([])
-    app.setStyleSheet(QSS)
+    app.setStyle("Fusion")
     app.setWindowIcon(QIcon(str(_ICON_PATH)))
     win = MainWindow()
     win.show()

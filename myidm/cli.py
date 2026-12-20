@@ -63,11 +63,11 @@ async def run(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="AeroGet", description="AeroGet 多线程分段下载器 v0.3")
+    ap = argparse.ArgumentParser(prog="AeroGet", description="AeroGet 多线程分段下载器 v0.4.0")
     ap.add_argument("url")
     ap.add_argument("-o", "--output", help="保存为指定文件")
     ap.add_argument("-d", "--dir", help="保存目录")
-    ap.add_argument("-c", "--conns", type=int, default=32, help="连接数（默认 32）")
+    ap.add_argument("-c", "--conns", type=int, default=32, help="连接上限（默认 32，动态调整）")
     ap.add_argument("-p", "--proxy", default=None, help="socks5://127.0.0.1:7890")
     ap.add_argument("--header", action="append", help="请求头，格式 'Key: Value'，可重复")
     ap.add_argument("--limit", type=int, default=0, help="限速 KB/s（0=不限）")

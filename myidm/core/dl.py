@@ -7,8 +7,8 @@ import hashlib
 import json
 import os
 import re
-import threading
 import time
+from bisect import bisect_left
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,15 +17,37 @@ from urllib.parse import unquote, urlsplit
 
 from . import net
 
-BLOCK = 4 * 1024 * 1024     # 每次请求 4MB：1MB 时实测只有 8.6MB/s，4MB 能到 25MB/s
-MIN_SPLIT = 4 * 1024 * 1024  # 剩余超过 4MB 才允许再切
-STATE_EVERY = 1.0           # 状态落盘间隔（秒）
+MIB = 1024 * 1024
+BLOCK = 32 * MIB  # 单次 Range 上限，实际分配取决于余量和连接速度
+MIN_SPLIT = MIB
+STATE_EVERY = 1.0
 
 Progress = Callable[[int, int, float], None]
 
 
 class DownloadError(RuntimeError):
     pass
+
+
+def _sparse(fh) -> bool:
+    """Windows 分段写入跳过空洞补零。只对当前的 .part 句柄操作。"""
+    if os.name != "nt":
+        return False
+    import ctypes
+    import msvcrt
+
+    try:
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(fh.fileno()))
+        flag = ctypes.c_ubyte(1)
+        count = ctypes.c_ulong()
+        # FSCTL_SET_SPARSE，文件系统不支持时照常进行普通写入。
+        return bool(
+            ctypes.windll.kernel32.DeviceIoControl(
+                handle, 0x000900C4, ctypes.byref(flag), 1, None, 0, ctypes.byref(count), None
+            )
+        )
+    except (OSError, AttributeError):
+        return False
 
 
 class RateLimiter:
@@ -108,9 +130,7 @@ def guess_extension(content_type: str) -> str:
     return _MIME_EXT.get(ct, "")
 
 
-def choose_filename(
-    headers: dict[str, str], final_url: str, original_url: str, current: Path
-) -> str:
+def choose_filename(headers: dict[str, str], final_url: str, original_url: str, current: Path) -> str:
     """按优先级确定文件名：Content-Disposition → 重定向后的 URL → 原 URL。
 
     遇到只有数字 ID、没有扩展名的链接时，使用最终 URL 里的真实文件名；
@@ -166,6 +186,14 @@ class Segment:
 
 
 @dataclass
+class Lane:
+    segment: Segment
+    began: float
+    offset: int
+    shared: bool = False
+
+
+@dataclass
 class Task:
     url: str
     dest: Path
@@ -190,10 +218,19 @@ class Task:
     _done: list[Segment] = field(default_factory=list)
     _queue: deque[Segment] = field(default_factory=deque)
     _active: int = 0
-    _fd: int = -1
     _fh: Optional[object] = None
-    _write_lock: threading.Lock = field(default_factory=threading.Lock)
-    _conns_pool: list = field(default_factory=list)
+    _seed: Optional[net.Conn] = None
+    _origin: str = ""
+    _request_headers: dict = field(default_factory=dict)
+    _response: dict = field(default_factory=dict)
+    _lanes: dict[int, Lane] = field(default_factory=dict)
+    _cap: int = 1
+    _desired: int = 1
+    _requests: int = 0
+    _errors: int = 0
+    _last_position: int = -1
+    _last_saved: int = -1
+    _snap: tuple = ()
     _t0: float = 0.0
     _history: list[tuple[float, int]] = field(default_factory=list)
     _prepared: bool = False
@@ -213,18 +250,32 @@ class Task:
     def state_path(self) -> Path:
         return self.dest.with_name(self.dest.name + ".idmstate")
 
-    def _choose_block(self) -> int:
-        if self.size <= 0:
-            return BLOCK
-        if self.size < 16 * 1024 * 1024:
-            return 1024 * 1024
-        if self.size < 64 * 1024 * 1024:
-            return 2 * 1024 * 1024
-        return BLOCK
+    @property
+    def connections(self) -> int:
+        return self._active
 
-    # ---------- 准备 ----------
+    @property
+    def lanes(self) -> tuple:
+        # 只发布不可变快照，界面线程不会遍历正在修改的下载区间。
+        return self._snap
+
     async def prepare(self) -> None:
-        size, range_ok, headers, final_url = await net.probe(self.url, proxy=self.proxy, headers=self.headers)
+        if self._prepared:
+            return
+        conn = net.Conn(self.url, proxy=self.proxy, headers=self.headers)
+        try:
+            size, ranges, headers = await conn.negotiate()
+            self._origin = conn.url
+            self._request_headers = conn.headers.copy()
+            self._response = headers
+            self._prepare_file(size, ranges, headers, conn.url)
+            self._seed = conn
+        except BaseException:
+            conn.discard()
+            raise
+
+    def _prepare_file(self, size, range_ok, headers, final_url) -> None:
+        self._last_position = self._last_saved = -1
         if size <= 0 and range_ok:
             raise DownloadError("服务器没有返回文件大小，无法分段下载")
         self.size = size
@@ -232,6 +283,7 @@ class Task:
         self.etag = headers.get("etag", "") or headers.get("last-modified", "")
         self.dest.parent.mkdir(parents=True, exist_ok=True)
 
+        original_dest = self.dest
         has_state = self.part_path.exists() and self.state_path.exists()
         if not has_state:
             picked = choose_filename(headers, final_url, self.url, self.dest)
@@ -239,16 +291,12 @@ class Task:
                 new_dest = unique_path(self.dest.with_name(picked))
                 self.dest = new_dest
                 self._log(f"使用服务器文件名：{new_dest.name}")
-                if self.renamed is not None:
-                    try:
-                        self.renamed(new_dest)
-                    except Exception:  # noqa: BLE001
-                        pass
             new_dest = unique_path(self.dest)
             if new_dest != self.dest:
                 self.dest = new_dest
                 self._log(f"重名处理：{self.dest.name}")
-        self.block_size = self._choose_block()
+        if self.renamed is not None and self.dest != original_dest:
+            self.renamed(self.dest)
 
         if not self.range_ok:
             self._done = []
@@ -267,21 +315,24 @@ class Task:
             self._done = []
             self._open_new()
 
-        self._rebuild_queue()
         self.done_bytes = sum(s.size for s in self._done)
+        self._rebuild_queue()
         self._prepared = True
 
     def _open_new(self) -> None:
-        # 不预分配：Windows 上 truncate 到几 GB 会真去写零，慢到能当卡顿；
-        # 稀疏写入由 seek 越界自动完成，未写区域读出来就是 0。
+        # 先建立空文件，正式写入时按文件系统能力启用稀疏写入。
         self.part_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.part_path, "wb"):
             pass
 
     def _write_at(self, offset: int, data: bytes) -> None:
-        with self._write_lock:
+        # 所有协程在同一个下载事件循环中运行，seek 和 write 中间没有 await。
+        if offset != self._last_position:
             self._fh.seek(offset)
-            self._fh.write(data)
+        self._last_position = -1
+        if self._fh.write(data) != len(data):
+            raise DownloadError("文件写入不完整，请检查剩余磁盘空间")
+        self._last_position = offset + len(data)
 
     def _load_state(self) -> None:
         try:
@@ -290,7 +341,7 @@ class Task:
             self._done = []
             self._log("断点状态损坏，将重新下载")
             return
-        if data.get("size") != self.size:
+        if not isinstance(data, dict) or data.get("size") != self.size:
             self._done = []
             self._log("文件大小已变化，将重新下载")
             return
@@ -298,34 +349,43 @@ class Task:
             self._done = []
             self._log("服务器文件已变化（ETag/Last-Modified 不一致），将重新下载")
             return
-        self._done = [Segment(int(a), int(b)) for a, b in data.get("done", [])]
+        try:
+            spans = sorted((int(a), int(b)) for a, b in data.get("done", []))
+            actual = self.part_path.stat().st_size
+            limit = min(self.size, actual)
+            if (
+                actual > self.size
+                or any(a < 0 or b < a or b >= limit for a, b in spans)
+                or any(b >= c for (_, b), (c, _) in zip(spans, spans[1:]))
+            ):
+                raise ValueError("区间超出文件范围")
+            self._done = [Segment(a, b) for a, b in spans]
+        except (ValueError, TypeError):
+            self._done = []
+            self._log("断点区间不正确，将重新下载")
 
     def _rebuild_queue(self) -> None:
-        """把未完成的区间重新切成段；一开始就切成至少 conns*2 段，
-        所有连接立刻并行干活（否则队列里就 1 个整段，只会开 1 个 worker）。"""
-        self._done.sort(key=lambda s: s.start)
+        self._queue.clear()
         cursor = 0
-        gaps: list[tuple[int, int]] = []
         for seg in self._done:
-            if seg.start > cursor:
-                gaps.append((cursor, seg.start - 1))
-            cursor = max(cursor, seg.end + 1)
+            if cursor < seg.start:
+                self._queue.append(Segment(cursor, seg.start - 1))
+            cursor = seg.end + 1
         if cursor < self.size:
-            gaps.append((cursor, self.size - 1))
-        self._queue = deque()
-        target_parts = max(1, self.conns * 2)
-        bs = max(1, self.block_size)
-        for a, b in gaps:
-            piece = max(bs, (self.size + target_parts - 1) // target_parts)
-            pos = a
-            while pos <= b:
-                n = min(piece, b - pos + 1)
-                if b - pos + 1 - n <= bs:
-                    n = b - pos + 1
-                self._queue.append(Segment(pos, pos + n - 1))
-                pos += n
+            self._queue.append(Segment(cursor, self.size - 1))
+
+        todo = self.size - self.done_bytes
+        self._cap = max(1, min(32, int(self.conns), (todo + 2 * MIB - 1) // (2 * MIB)))
+        if self.limiter and self.limiter.rate:
+            self._cap = min(self._cap, max(1, int(self.limiter.rate // (256 * 1024))))
+        self._desired = min(self._cap, 8)
+        # 首轮尽量均分，最后一段由取任务的协程按剩余量重新计算。
+        self.block_size = max(1, min(BLOCK, (todo + self._desired - 1) // self._desired))
+        self._log(f"分段下载 · 初始 {self._desired} 路 · 上限 {self._cap} 路")
 
     def _save_state(self) -> None:
+        if self._last_saved == self.done_bytes:
+            return
         payload = {
             "url": self.url,
             "size": self.size,
@@ -335,189 +395,192 @@ class Task:
         tmp = self.state_path.with_name(self.state_path.name + ".tmp")
         tmp.write_text(json.dumps(payload), "utf-8")
         os.replace(tmp, self.state_path)
+        self._last_saved = self.done_bytes
 
-    # ---------- 完成区间记录 ----------
     def _mark_done(self, start: int, end: int) -> None:
-        merged: list[Segment] = []
-        cur = Segment(start, end)
-        for seg in self._done:
-            if seg.end + 1 < cur.start:
-                merged.append(seg)
-            elif cur.end + 1 < seg.start:
-                merged.append(cur)
-                cur = seg
-            else:
-                cur = Segment(min(cur.start, seg.start), max(cur.end, seg.end))
-        merged.append(cur)
-        self._done = merged
-        self.done_bytes = sum(s.size for s in self._done)
+        """写入所有权由 _claim 独占。只合并相邻项，不重复扫描全部历史。"""
+        parts = self._done
+        i = bisect_left(parts, start, key=lambda s: s.start)
+        if (i and parts[i - 1].end >= start) or (i < len(parts) and parts[i].start <= end):
+            raise DownloadError("检测到下载区间重叠")
+        prev = i and parts[i - 1].end + 1 == start
+        following = i < len(parts) and parts[i].start == end + 1
+        if prev and following:
+            parts[i - 1].end = parts.pop(i).end
+        elif prev:
+            parts[i - 1].end = end
+        elif following:
+            parts[i].start = start
+        else:
+            parts.insert(i, Segment(start, end))
+        self.done_bytes += end - start + 1
 
-    # ---------- 抓取 ----------
-    async def _fetch(self, start: int, end: int, holder: dict) -> None:
-        """流式读取一段并边收边写盘，进度实时可见；出错从断点位置重试。"""
-        pos = start
-        last: Optional[Exception] = None
-        for attempt in range(self.retries):
-            if self.paused:
-                raise asyncio.CancelledError
-            conn = holder.get("conn")
-            if conn is None:
-                conn = net.Conn(self.url, proxy=self.proxy, headers=self.headers)
-                holder["conn"] = conn
-            try:
-                async for piece in conn.stream(pos, end):
-                    if self.paused:
-                        raise asyncio.CancelledError
-                    if self.limiter:
-                        await self.limiter.acquire(len(piece))
-                    self._write_at(pos, piece)
-                    self._mark_done(pos, pos + len(piece) - 1)
-                    pos += len(piece)
-                if pos > end:
-                    return
-                raise ConnectionError(f"分片不全：{pos - start}/{end - start + 1}")
-            except asyncio.CancelledError:
-                await conn.close()
-                holder["conn"] = None
-                raise
-            except Exception as e:  # noqa: BLE001
-                last = e
-                await conn.close()
-                holder["conn"] = None
-                await asyncio.sleep(min(0.4 * (2**attempt), 6.0))
-        if isinstance(last, ConnectionRefusedError) and self.proxy:
-            raise DownloadError(f"代理 {self.proxy} 未运行或端口错误，请检查代理（{last}）")
-        raise DownloadError(f"分片 {pos}-{end} 重试 {self.retries} 次仍失败：{last}")
-
-    async def _next(self) -> Optional[Segment]:
+    def _claim(self, lane_id: int, speed: float) -> Optional[Segment]:
+        """只有此处能交付区间，分配和收缩区间在同一事件循环内原子完成。"""
+        if lane_id >= self._desired:
+            return None
         if self._queue:
-            return self._queue.popleft()
+            gap = self._queue[0]
+            size = self.block_size
+            if speed:
+                size = int(min(BLOCK, max(2 * MIB, speed * 3.0)))
+            waiting = max(1, self._desired - len(self._lanes))
+            if gap.size >= waiting * MIN_SPLIT:
+                size = min(size, (gap.size + waiting - 1) // waiting)
+            if gap.size <= size or (waiting == 1 and gap.size <= size + MIB // 4):
+                return self._queue.popleft()
+            out = Segment(gap.start, gap.start + size - 1)
+            gap.start += size
+            return out
+
+        # 空闲连接只接管明显落后的区间。保留原连接前缀，后缀交给空闲连接。
+        if self.limiter and self.limiter.rate:
+            return None
+        now = time.monotonic()
+        for lane in sorted(self._lanes.values(), key=lambda x: -x.segment.size):
+            seg = lane.segment
+            elapsed = now - lane.began
+            rate = (seg.start - lane.offset) / max(0.001, elapsed)
+            if lane.shared or seg.size < MIN_SPLIT or elapsed < 0.09:
+                continue
+            if speed and (rate * 2.5 >= speed or seg.size < rate * 0.40):
+                continue
+            if not speed and seg.size < 4 * MIB:
+                continue
+            # 扩容时两条连接各承担一半，已有快速连接接管慢尾段时才缩短原段。
+            keep = seg.size // 2
+            if speed:
+                keep = max(256 * 1024, min(keep, int(rate * 0.15)))
+            out = Segment(seg.start + keep, seg.end)
+            seg.end = out.start - 1
+            lane.shared = True
+            self._log(f"空闲连接接管尾段 {out.size / MIB:.1f} MiB")
+            return out
         return None
 
-    async def _worker(self) -> None:
-        holder: dict = {"conn": None}
+    async def _fetch(self, lane: Lane, conn: net.Conn) -> None:
+        seg = lane.segment
+        for attempt in range(max(1, self.retries)):
+            self._requests += 1
+            end = seg.end
+            try:
+                async for piece in conn.stream(seg.start, end, total=self.size, validator=self.etag):
+                    if self.paused:
+                        raise asyncio.CancelledError
+                    if self.limiter and self.limiter.rate:
+                        await self.limiter.acquire(len(piece))
+                    # 在网络读取期间，尾部可能已让给其他连接。
+                    if len(piece) > seg.size:
+                        piece = memoryview(piece)[: seg.size]
+                    if piece:
+                        self._write_at(seg.start, piece)
+                        self._mark_done(seg.start, seg.start + len(piece) - 1)
+                        seg.start += len(piece)
+                    if seg.start > seg.end and end != seg.end:
+                        conn.discard()
+                        return
+                if not seg.size:
+                    return
+                raise ConnectionError("分段未接收完整")
+            except (net.RangeError, DownloadError):
+                raise
+            except (OSError, net.HttpError, asyncio.IncompleteReadError) as exc:
+                conn.discard()
+                if isinstance(exc, net.HttpError) and exc.status not in (408, 429, 500, 502, 503, 504):
+                    raise
+                if isinstance(exc, OSError) and exc.errno in (13, 28):
+                    raise
+                self._errors += 1
+                if not seg.size:
+                    return
+                if attempt + 1 >= self.retries:
+                    raise DownloadError(f"分段下载失败，已尝试 {attempt + 1} 次：{exc}") from exc
+                # 已失效的长连接可以直接重连，服务端限流时则退避。
+                delay = (
+                    0.05 if attempt == 0 and isinstance(exc, ConnectionError) else min(0.5 * 2**attempt, 6)
+                )
+                await asyncio.sleep(delay)
+
+    async def _worker(self, lane_id: int) -> None:
+        conn = self._seed
+        self._seed = None
+        if conn is None:
+            conn = net.Conn(self._origin, proxy=self.proxy, headers=self._request_headers)
+        speed = 0.0
         try:
             while not self.paused:
-                seg = await self._next()
+                seg = self._claim(lane_id, speed)
+                if seg is None and speed and self._lanes and not self._queue:
+                    # 局域网/高速线路可能在首个速度采样前就已有空闲连接。
+                    # 只为明显掉队且仍有大段数据的连接稍作等待。
+                    now = time.monotonic()
+                    for other in self._lanes.values():
+                        age = now - other.began
+                        if (
+                            age < 0.09
+                            and not other.shared
+                            and other.segment.size >= MIN_SPLIT
+                            and (other.segment.start - other.offset) < speed * age * 0.4
+                        ):
+                            await asyncio.sleep(0.095 - age)
+                            seg = self._claim(lane_id, speed)
+                            break
                 if seg is None:
                     break
-                self._active += 1
+                lane = Lane(seg, time.monotonic(), seg.start)
+                self._lanes[lane_id] = lane
+                self._active = len(self._lanes)
                 try:
-                    start, end = seg.start, seg.end
-                    while start <= end and not self.paused:
-                        n = min(self.block_size, end - start + 1)
-                        await self._fetch(start, start + n - 1, holder)
-                        start += n
-                        # 尾部分段再切分：队列空了、别人还在跑、自己还有大块剩余
-                        remaining = end - start + 1
-                        if (
-                            not self._queue
-                            and remaining > MIN_SPLIT
-                            and (self._active > 1 or self.conns > 1)
-                        ):
-                            mid = start + remaining // 2
-                            self._queue.append(Segment(mid, end))
-                            end = mid - 1
+                    await self._fetch(lane, conn)
+                    speed = (seg.start - lane.offset) / max(0.001, time.monotonic() - lane.began)
                 finally:
-                    self._active -= 1
+                    self._lanes.pop(lane_id, None)
+                    self._active = len(self._lanes)
         finally:
-            conn = holder.get("conn")
-            if conn is not None:
-                await conn.close()
+            conn.discard()
 
-    # ---------- 单连接流式下载（服务器不支持 Range 时） ----------
-    async def _run_single(self) -> Path:
-        if self.done_bytes and not self.paused and self.part_path.exists():
-            fh = open(self.part_path, "r+b", buffering=0)
-            fh.truncate(self.done_bytes)
-            fh.close()
-        self._fh = open(self.part_path, "wb", buffering=0)
-        self._t0 = time.monotonic()
-        self._history = [(self._t0, self.done_bytes)]
-        writer = None
-        last_cb = [0.0]
-
-        def report() -> None:
-            if not self.progress:
-                return
-            now = time.monotonic()
-            self._history.append((now, self.done_bytes))
-            while len(self._history) > 2 and now - self._history[0][0] > 3.0:
-                self._history.pop(0)
-            span = now - self._history[0][0]
-            speed = (self.done_bytes - self._history[0][1]) / span if span > 0.05 else 0.0
-            self.progress(self.done_bytes, self.size, speed)
-
-        try:
-            reader, writer, headers = await net.open_stream(
-                self.url, proxy=self.proxy, headers=self.headers
+    def _report(self) -> float:
+        now = time.monotonic()
+        self._history.append((now, self.done_bytes))
+        while len(self._history) > 2 and now - self._history[0][0] > 2.0:
+            self._history.pop(0)
+        span = now - self._history[0][0]
+        speed = (self.done_bytes - self._history[0][1]) / span if span > 0.05 else 0
+        self._snap = tuple(
+            (
+                i + 1,
+                lane.segment.start - lane.offset,
+                lane.segment.end + 1 - lane.offset,
+                (lane.segment.start - lane.offset) / max(0.01, now - lane.began),
             )
-            cl = headers.get("content-length")
-            if cl and cl.isdigit():
-                self.size = int(cl)
-            chunked = headers.get("transfer-encoding", "").lower() == "chunked"
-            while not self.paused:
-                if chunked:
-                    line = await reader.readline()
-                    if not line:
-                        break
-                    size_str = line.decode("latin-1").strip().split(";")[0]
-                    if not size_str:
-                        continue
-                    n = int(size_str, 16)
-                    if n == 0:
-                        await reader.readline()
-                        break
-                    left = n
-                    while left > 0 and not self.paused:
-                        buf = await reader.read(min(left, 1024 * 1024))
-                        if not buf:
-                            raise ConnectionError("连接提前结束")
-                        self._fh.write(buf)
-                        self.done_bytes += len(buf)
-                        left -= len(buf)
-                        if self.limiter:
-                            await self.limiter.acquire(len(buf))
-                        now = time.monotonic()
-                        if now - last_cb[0] >= 0.5:
-                            last_cb[0] = now
-                            report()
-                    if not self.paused:
-                        await reader.readexactly(2)
-                else:
-                    buf = await reader.read(1024 * 1024)
-                    if not buf:
-                        break
-                    self._fh.write(buf)
-                    self.done_bytes += len(buf)
-                    if self.limiter:
-                        await self.limiter.acquire(len(buf))
-                    now = time.monotonic()
-                    if now - last_cb[0] >= 0.5:
-                        last_cb[0] = now
-                        report()
-        finally:
-            if writer is not None:
-                try:
-                    writer.close()
-                except Exception:  # noqa: BLE001
-                    pass
-            if self._fh is not None:
-                try:
-                    self._fh.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                self._fh = None
-        if self.paused:
-            raise asyncio.CancelledError
-        if self.size and self.done_bytes != self.size:
-            raise DownloadError(f"未完成：{self.done_bytes}/{self.size}")
-        if not self.size:
-            self.size = self.done_bytes
-        path = self._finalize()
+            for i, lane in sorted(self._lanes.items())
+        )
         if self.progress:
-            self.progress(self.done_bytes, self.size, 0.0)
-        return path
+            self.progress(self.done_bytes, self.size, speed)
+        return speed
+
+    async def _run_single(self) -> None:
+        conn = self._seed
+        self._active = 1
+        last = 0.0
+        try:
+            with open(self.part_path, "wb") as fh:
+                async for data in net.read_stream(conn.reader, self._response):
+                    if self.paused:
+                        raise asyncio.CancelledError
+                    if self.limiter and self.limiter.rate:
+                        await self.limiter.acquire(len(data))
+                    if fh.write(data) != len(data):
+                        raise DownloadError("文件写入不完整")
+                    self.done_bytes += len(data)
+                    if time.monotonic() - last > 0.25:
+                        last = time.monotonic()
+                        self._report()
+        finally:
+            self._active = 0
+        if self.size and self.size != self.done_bytes:
+            raise DownloadError("文件接收不完整")
+        self.size = self.done_bytes
 
     # ---------- 校验/收尾 ----------
     def _verify(self, path: Path) -> None:
@@ -544,77 +607,106 @@ class Task:
         self._log(f"{algo().name.upper()} 校验通过")
 
     def _finalize(self) -> Path:
-        self._verify(self.part_path)
-        os.replace(self.part_path, self.dest)
-        self.state_path.unlink(missing_ok=True)
+        part, state = self.part_path, self.state_path
+        if self.dest.exists():
+            self.dest = unique_path(self.dest)
+            if self.renamed:
+                self.renamed(self.dest)
+        os.replace(part, self.dest)
+        state.unlink(missing_ok=True)
         return self.dest
 
-    # ---------- 主流程 ----------
-    async def run(self) -> Path:
-        if not self._prepared:
-            await self.prepare()
-        if not self.range_ok:
-            return await self._run_single()
-        if self.done_bytes >= self.size and self.part_path.exists():
-            return self._finalize()
-
+    async def _parallel(self) -> None:
         self._fh = open(self.part_path, "r+b", buffering=0)
-        self._t0 = time.monotonic()
-        self._history = [(self._t0, self.done_bytes)]
-        stop = asyncio.Event()
+        # 普通文件写满后保留稀疏标记，取消标记可能触发整个文件的同步刷盘。
+        # 可挂载的映像使用常规文件，避免影响之后的挂载。
+        images = {".iso", ".img", ".vhd", ".vhdx", ".vdi", ".vmdk", ".wim", ".esd"}
+        if self._desired > 1 and self.dest.suffix.lower() not in images:
+            _sparse(self._fh)
+        workers = {}
+        last_save = last_tune = time.monotonic()
+        last_speed = 0.0
+        last_errors = 0
+        last_tick = last_save
 
-        async def ticker() -> None:
-            last_save = 0.0
-            while not stop.is_set():
-                try:
-                    await asyncio.wait_for(stop.wait(), timeout=0.5)
-                    return
-                except asyncio.TimeoutError:
-                    pass
+        def launch():
+            for slot in range(self._desired):
+                if slot not in workers:
+                    workers[slot] = asyncio.create_task(self._worker(slot))
+
+        try:
+            self._save_state()
+            launch()
+            while workers:
+                done, _ = await asyncio.wait(
+                    workers.values(), timeout=0.25, return_when=asyncio.FIRST_COMPLETED
+                )
+                for slot, worker in list(workers.items()):
+                    if worker in done:
+                        worker.result()
+                        workers.pop(slot)
                 now = time.monotonic()
-                while len(self._history) > 2 and now - self._history[0][0] > 3.0:
-                    self._history.pop(0)
-                self._history.append((now, self.done_bytes))
-                span = now - self._history[0][0]
-                speed = (self.done_bytes - self._history[0][1]) / span if span > 0.05 else 0.0
-                if self.progress:
-                    self.progress(self.done_bytes, self.size, speed)
+                if now - last_tick < 0.24 or not workers:
+                    continue
+                last_tick = now
+                speed = self._report()
                 if now - last_save >= STATE_EVERY:
                     self._save_state()
                     last_save = now
-
-        tick_task = asyncio.create_task(ticker())
-        workers: list[asyncio.Task] = []
-        try:
-            workers = [
-                asyncio.create_task(self._worker())
-                for _ in range(max(1, min(self.conns, len(self._queue))))
-            ]
-            await asyncio.gather(*workers)
-        except BaseException:
-            for w in workers:
-                w.cancel()
-            if workers:
-                await asyncio.gather(*workers, return_exceptions=True)
-            raise
+                if now - last_tune >= 0.7 and not self.paused:
+                    remaining = self.size - self.done_bytes
+                    # 仅为还有充足工作量的任务增开连接，避免短任务结尾重复握手。
+                    if self._errors > last_errors:
+                        self._desired = max(1, self._desired // 2)
+                    elif (
+                        self._desired < self._cap
+                        and len(workers) == self._desired
+                        and remaining > max(self._desired * 4 * MIB, speed * 1.5)
+                        and speed > 0
+                        and speed >= last_speed * 0.95
+                        and not (self.limiter and self.limiter.rate)
+                    ):
+                        self._desired = min(self._cap, self._desired + max(1, self._desired // 2))
+                        launch()
+                    last_errors, last_speed, last_tune = self._errors, speed, now
         finally:
-            stop.set()
-            try:
-                await asyncio.wait_for(tick_task, timeout=2.0)
-            except Exception:  # noqa: BLE001
-                tick_task.cancel()
-            if self._fh is not None:
-                self._fh.close()
-                self._fh = None
+            for worker in workers.values():
+                worker.cancel()
+            if workers:
+                await asyncio.gather(*workers.values(), return_exceptions=True)
+            self._fh.close()
+            self._fh = None
             self._save_state()
+            self._snap = ()
 
-        if self.done_bytes >= self.size:
+    async def run(self) -> Path:
+        try:
+            if not self._prepared:
+                await self.prepare()
+            self._t0 = time.monotonic()
+            self._history = [(self._t0, self.done_bytes)]
+            if self.paused:
+                raise asyncio.CancelledError
+            if not self.range_ok:
+                await self._run_single()
+            elif self.done_bytes < self.size:
+                await self._parallel()
+            if self.paused:
+                raise asyncio.CancelledError
+            if self.done_bytes != self.size or self.part_path.stat().st_size != self.size:
+                raise DownloadError(f"文件未完成：{self.done_bytes}/{self.size}")
             if self.progress:
                 self.progress(self.done_bytes, self.size, 0.0)
+            if self.checksum:
+                await asyncio.to_thread(self._verify, self.part_path)
+            if self.paused:
+                raise asyncio.CancelledError
             return self._finalize()
-        if self.paused:
-            raise asyncio.CancelledError
-        raise DownloadError(f"未完成：{self.done_bytes}/{self.size}")
+        finally:
+            if self._seed is not None:
+                self._seed.discard()
+                self._seed = None
+            self._prepared = False
 
     def pause(self) -> None:
         self.paused = True
