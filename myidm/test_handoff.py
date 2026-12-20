@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from .core import proxy as routes
 from .core import recovery
-from .test_batch import Desktop, contents
+from .test_batch import Desktop, Files, contents
 
 
 class HandoffTests(Desktop):
@@ -23,23 +23,50 @@ class HandoffTests(Desktop):
         self.assertFalse(self.win.items)
 
     def test_commit_survives_restart_with_pinned_proxy(self):
-        self.win.proxy_mode.setCurrentIndex(self.win.proxy_mode.findData("system"))
-        with patch.object(
-            routes, "windows_settings", return_value=routes.WindowsSettings("127.0.0.1:55555")
-        ):
-            self.assertEqual(self.request("prepare")[0], 200)
-        self.win.proxy_mode.setCurrentIndex(0)
+        import threading
+        from http.server import ThreadingHTTPServer
+        from urllib.parse import urlsplit
+
+        class OriginMustNotReceive(Files):
+            def do_GET(req):
+                req.server.requests.append(req.path)
+                req.send_error(502, "fixture must go through the pinned proxy")
+
+        class FixedProxy(Files):
+            def do_GET(req):
+                req.server.requests.append((req.path, req.headers.get("Range")))
+                if req.path != req.server.expected_url:
+                    req.send_error(502, "foreign target")
+                    return
+                req.path = urlsplit(req.path).path
+                super().do_GET()
+
+        self.server.requests = []
+        self.server.RequestHandlerClass = OriginMustNotReceive
+        proxy = ThreadingHTTPServer(("127.0.0.1", 0), FixedProxy)
+        proxy.requests, proxy.expected_url = [], self.urls[0]
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval":.05}, daemon=True).start()
+        addr = f"127.0.0.1:{proxy.server_port}"
+        self.win.proxy_mode.setCurrentIndex(self.win.proxy_mode.findData("http"))
+        self.win.e_proxy.setText(addr)
+        self.assertEqual(self.request("prepare")[1]["status"], "accepted")
+        self.assertEqual(proxy.requests, [(self.urls[0], "bytes=0-0")])
+        self.assertFalse(self.win.items)
+
+        self.win.proxy_mode.setCurrentIndex(self.win.proxy_mode.findData("direct"))
         self.win.close()
         self.open_window()
         self.assertFalse(self.win.items)
-        with patch.object(routes, "windows_settings", side_effect=routes.Unavailable("系统代理离线")):
-            self.assertEqual(self.request("start")[1]["status"], "started")
-            it = self.win.items[0]
-            self.wait(lambda: it.status == "等待代理")
-            self.assertEqual(it.proxy, "system")
-            self.assertFalse(it.dest.exists())
-            self.win.do_pause_all()
-        self.assertEqual(self.request("start")[0], 200)
+        self.assertEqual(self.post("/handoff/start", {"ticket": "a" * 32})[1]["status"], "started")
+        it = self.win.items[0]
+        self.assertEqual(it.proxy, "http://" + addr)
+        self.wait(it.dest.is_file)
+        self.assertEqual(it.dest.read_bytes(), contents("/file-0.zip"))
+        self.assertTrue(any(rng != "bytes=0-0" for _, rng in proxy.requests))
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(self.post("/handoff/start", {"ticket": "a" * 32})[1]["status"], "started")
         self.assertEqual(len(self.win.items), 1)
 
     def test_replay_and_persist_failure(self):

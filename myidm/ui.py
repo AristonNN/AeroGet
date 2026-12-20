@@ -1,4 +1,4 @@
-"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v0.7.0-dev）。"""
+"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v1.0.0）。"""
 
 from __future__ import annotations
 
@@ -50,6 +50,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -58,6 +59,9 @@ from PySide6.QtWidgets import (
 )
 
 from . import batch, handoff
+from .appearance import ThemeController, appearance_stylesheet
+from .media_ui import VideoDialog, manual_video_link
+from .speed_panel import SegmentPanel, SpeedChart
 from .core import proxy as routes
 from .core import recovery
 from .core.dl import RateLimiter, Task, safe_filename
@@ -68,7 +72,7 @@ from .core.local_api import (
     remember_port,
 )
 from .recovery_ui import RecoveryControls
-from .visuals import DARK, LIGHT, CellDelegate, Sparkline, glyph, style
+from .visuals import DARK, LIGHT, CellDelegate, glyph, style
 
 _ICON_PATH = Path(__file__).resolve().parent / "assets" / "aeroget.ico"
 
@@ -149,6 +153,7 @@ class Bridge(QObject):
     phase = Signal(object, str)
     log = Signal(str)
     external_added = Signal(object, object)  # payload, Future
+    handoff_preflight = Signal(object, object)  # request, failure
 
 
 class Runner(QThread):
@@ -179,12 +184,12 @@ class Runner(QThread):
 class MainWindow(RecoveryControls, QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AeroGet · 下载管理器 v0.7.0-dev")
+        self.setWindowTitle("AeroGet · 下载管理器 v1.0.0")
         self.setWindowIcon(QIcon(str(_ICON_PATH)))
-        screen = self.screen().availableGeometry()
-        self.setMinimumSize(920, 540)
-        self.resize(min(1220, screen.width() - 32), min(760, screen.height() - 64))
+        self._screen_hooked = False
+        self._fit_available_screen(self.screen(), initial=True)
         self._closing = False
+        self.video_dialog = None
         self._saved = None
         self._queue_read_error = False
         self.runner = Runner()
@@ -201,6 +206,8 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.bridge.state.connect(self._on_state)
         self.bridge.renamed.connect(self._on_renamed)
         self.bridge.log.connect(self._log)
+        self.handoff_gate = handoff.PrepareGate(self)
+        self.bridge.handoff_preflight.connect(self._on_handoff_preflight, Qt.QueuedConnection)
         self.bridge.external_added.connect(self._on_external_add)
         self.e_dir.setText(str(self.download_dir))
         self._load_queue()
@@ -233,6 +240,25 @@ class MainWindow(RecoveryControls, QMainWindow):
         QTimer.singleShot(0, self.recovery_boot)
 
     # ---------- UI ----------
+    def _fit_available_screen(self, screen, *, initial=False):
+        if screen is None:
+            return
+        room = screen.availableGeometry()
+        limit_w = max(1, room.width() - 26)
+        limit_h = max(1, room.height() - 54)
+        self.setMinimumSize(min(920, limit_w), min(540, limit_h))
+        if initial:
+            self.resize(min(1220, limit_w), min(760, limit_h))
+        elif not self.isMaximized() and not self.isFullScreen():
+            self.resize(min(self.width(), limit_w), min(self.height(), limit_h))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        handle = self.windowHandle()
+        if not self._screen_hooked and handle is not None:
+            handle.screenChanged.connect(self._fit_available_screen)
+            self._screen_hooked = True
+
     def icon_pix(self, name, tint="muted", size=18):
         key = name, tint, size
         if key not in self._icons:
@@ -258,11 +284,11 @@ class MainWindow(RecoveryControls, QMainWindow):
     def _set_theme(self):
         self.colors = DARK if self.dark else LIGHT
         self._icons = {}
-        self.setStyleSheet(style(self.colors))
+        self.setStyleSheet(appearance_stylesheet(style(self.colors), self.dark))
         for btn, symbol, tint in self._buttons:
             if btn is self.btn_theme:
                 symbol = "sun" if self.dark else "moon"
-                btn.setToolTip("切换到浅色模式" if self.dark else "切换到深色模式")
+                btn.setToolTip("主题：" + self.appearance.description())
             if btn in self.nav:
                 tint = "accent" if btn.isChecked() else "muted"
             btn.setIcon(QIcon(self.icon_pix(symbol, tint)))
@@ -273,19 +299,22 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.table.viewport().update()
 
     def toggle_theme(self):
-        self.dark = not self.dark
+        self.appearance.show_menu(self.btn_theme)
+
+    def _appearance_changed(self, dark: bool):
+        self.dark = dark
         self._set_theme()
-        self.prefs.setValue("dark", self.dark)
 
     def _build(self):
         self._buttons = []
         self.prefs = QSettings(str(self._queue_file().parent / "appearance.ini"), QSettings.IniFormat)
-        self.dark = self.prefs.value("dark", True, type=bool)
+        self.appearance = ThemeController(self.prefs, self)
+        self.dark = self.appearance.is_dark
         self.colors = DARK if self.dark else LIGHT
         self._icons = {}
         root = QWidget()
         root.setObjectName("base")
-        self.setCentralWidget(root)
+        root.setMinimumSize(920, 540)
         layout = QHBoxLayout(root)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -346,7 +375,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         left.addSpacing(10)
         foot = QHBoxLayout()
         foot.setContentsMargins(11, 0, 10, 0)
-        foot.addWidget(self._label("v0.7.0-dev", "version"))
+        foot.addWidget(self._label("v1.0.0", "version"))
         foot.addStretch()
         self.btn_theme = self._btn("", "sun", self.toggle_theme, tip="切换主题")
         foot.addWidget(self.btn_theme)
@@ -354,8 +383,8 @@ class MainWindow(RecoveryControls, QMainWindow):
         layout.addWidget(rail)
 
         body = QVBoxLayout()
-        body.setContentsMargins(26, 20, 26, 12)
-        body.setSpacing(15)
+        body.setContentsMargins(24, 20, 24, 12)
+        body.setSpacing(12)
         layout.addLayout(body, 1)
         top = QHBoxLayout()
         self.heading = self._label("全部任务", "title")
@@ -364,7 +393,9 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText("搜索文件名    Ctrl+F")
-        self.search.setMaximumWidth(245)
+        self.search.setMinimumWidth(176)
+        self.search.setMaximumWidth(300)
+        self.search.setAccessibleName("搜索文件名")
         self.find_action = self.search.addAction(QIcon(), QLineEdit.LeadingPosition)
         self.search.textChanged.connect(self.filter_all)
         top.addWidget(self.search)
@@ -394,7 +425,8 @@ class MainWindow(RecoveryControls, QMainWindow):
         stats.addWidget(velocity)
         curve = QVBoxLayout()
         curve.setSpacing(2)
-        self.graph = Sparkline(self)
+        self.graph = SpeedChart(self)
+        self._live_speed = None
         self.graph.setToolTip("最近 60 秒所有进行中任务的合计速度")
         curve.addWidget(self.graph, 1)
         times = QHBoxLayout()
@@ -445,7 +477,12 @@ class MainWindow(RecoveryControls, QMainWindow):
             "粘贴多个链接并选择下载文件",
         )
         self.btn_add = self._btn(" 添加下载", "add", self.do_add, "primary", "添加下载", "#FFFFFF")
-        for w in (self.e_url, self.btn_paste, self.btn_batch, self.btn_add):
+        self.btn_video = self._btn(
+            " 手动视频", "video", self.open_video, "secondary",
+            "手动添加 MP4 / WebM，或经确认下载未加密 M3U8",
+        )
+        self.btn_video.setAccessibleName("手动视频下载")
+        for w in (self.e_url, self.btn_paste, self.btn_batch, self.btn_video, self.btn_add):
             w.setFixedHeight(44)
             entry.addWidget(w, 1 if w is self.e_url else 0)
         body.addLayout(entry)
@@ -484,10 +521,52 @@ class MainWindow(RecoveryControls, QMainWindow):
         toolbar.addWidget(self.btn_detail)
         toolbar.addWidget(self.btn_open_task)
         queue.addLayout(toolbar)
+        filters = QHBoxLayout()
+        filters.setContentsMargins(14, 0, 14, 8)
+        filters.setSpacing(8)
+        self.type_filter = QComboBox()
+        self.type_filter.setObjectName("task-type-filter")
+        self.type_filter.setAccessibleName("按文件类型筛选")
+        for label in ("全部类型", "图片", "视频", "音频", "压缩包", "程序", "文档", "其他"):
+            self.type_filter.addItem(label, "" if label == "全部类型" else label)
+        self.task_sort = QComboBox()
+        self.task_sort.setObjectName("task-sort")
+        self.task_sort.setAccessibleName("改变任务显示顺序")
+        self.task_sort.setToolTip("只改变列表显示顺序，不影响下载队列")
+        for label, mode in (
+            ("队列顺序", "queue"),
+            ("最近添加", "recent"),
+            ("文件名 A → Z", "name-asc"),
+            ("文件名 Z → A", "name-desc"),
+            ("大小：大到小", "size-desc"),
+            ("大小：小到大", "size-asc"),
+        ):
+            self.task_sort.addItem(label, mode)
+        for caption, combo in (("文件类型", self.type_filter), ("排序", self.task_sort)):
+            label = self._label(caption, "muted")
+            label.setBuddy(combo)
+            filters.addWidget(label)
+            combo.setMinimumHeight(32)
+            filters.addWidget(combo)
+        filters.addStretch()
+        self.visible_tasks = self._label("显示 0 项", "muted")
+        self.visible_tasks.setAccessibleName("当前显示任务数量")
+        filters.addWidget(self.visible_tasks)
+        queue.addLayout(filters)
         self.table = QTableWidget(0, 6)
+        self.table.setSortingEnabled(False)
+        self._visual_sort_timer = QTimer(self)
+        self._visual_sort_timer.setSingleShot(True)
+        self._visual_sort_timer.setInterval(120)
+        self._visual_sort_timer.timeout.connect(self._apply_visual_order)
+        self.task_sort.currentIndexChanged.connect(self._apply_visual_order)
+        self.type_filter.currentIndexChanged.connect(self.filter_all)
+        self.table.model().rowsInserted.connect(self._queue_visual_sort)
+        self.table.model().rowsRemoved.connect(self._queue_visual_sort)
         self.table.setHorizontalHeaderLabels(["  文件名称", "大小", "下载进度", "速度", "剩余时间", "状态"])
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(58)
+        self.table.verticalHeader().setDefaultSectionSize(54)
+        self.table.setAccessibleName("下载任务表")
         self.table.setShowGrid(False)
         self.table.setMouseTracking(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -547,6 +626,16 @@ class MainWindow(RecoveryControls, QMainWindow):
             if seq == "Delete":
                 key.setContext(Qt.WidgetShortcut)
             key.activated.connect(act)
+        # Keep the desktop layout; when a high-DPI work area is smaller,
+        # use the two outer scrollbars rather than losing controls off-screen.
+        self.workspace_scroll = QScrollArea(self)
+        self.workspace_scroll.setObjectName("download-workspace")
+        self.workspace_scroll.setAccessibleName("下载管理工作区")
+        self.workspace_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.workspace_scroll.setWidgetResizable(True)
+        self.workspace_scroll.setWidget(root)
+        self.setCentralWidget(self.workspace_scroll)
+        self.appearance.changed.connect(self._appearance_changed)
         self._set_theme()
         self.update_buttons()
         self.e_url.setFocus()
@@ -775,8 +864,10 @@ class MainWindow(RecoveryControls, QMainWindow):
     def filter_row(self, row):
         it = self.items[row]
         group = self.views[self.section][2]
+        category = self.type_filter.currentData()
         hide = bool(
             (group and it.status not in group)
+            or (category and _category(it.dest.name) != category)
             or self.search.text().strip().casefold() not in it.dest.name.casefold()
         )
         if self.table.isRowHidden(row) != hide:
@@ -789,6 +880,43 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.update_buttons()
         self.summary()
 
+    def _queue_visual_sort(self, *_):
+        if not self._closing and self.task_sort.currentData() != "queue" and not self._visual_sort_timer.isActive():
+            self._visual_sort_timer.start()
+
+    def _apply_visual_order(self, *_):
+        self._visual_sort_timer.stop()
+        if self.table.rowCount() != len(self.items):
+            return
+        mode = self.task_sort.currentData()
+        desired = list(range(len(self.items)))
+        if mode == "recent":
+            desired.reverse()
+        elif mode in ("name-asc", "name-desc"):
+            desired.sort(key=lambda r: self.items[r].dest.name.casefold(), reverse=(mode == "name-desc"))
+        elif mode in ("size-asc", "size-desc"):
+            sign = 1 if mode == "size-asc" else -1
+            desired.sort(
+                key=lambda r: (
+                    not (self.items[r].total or self.items[r].status == "完成"),
+                    sign * self.items[r].total,
+                )
+            )
+        # Table rows equal queue indexes throughout download, recovery and remove paths.
+        # Moving vertical header sections preserves these logical row indexes.
+        header = self.table.verticalHeader()
+        if all(header.logicalIndex(pos) == row for pos, row in enumerate(desired)):
+            return
+        updates = self.table.updatesEnabled()
+        self.table.setUpdatesEnabled(False)
+        try:
+            for pos, row in enumerate(desired):
+                current = header.visualIndex(row)
+                if current != pos:
+                    header.moveSection(current, pos)
+        finally:
+            self.table.setUpdatesEnabled(updates)
+
     def summary(self, tick=False):
         counts = Counter(it.status for it in self.items)
         live = [it for it in self.items if it.status in ("准备", "下载中")]
@@ -798,23 +926,29 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.tasks_label.setText(str(len(live)))
         self.done_label.setText(str(counts["完成"]))
         self.conn_label.setText(str(sum(x.task.connections for x in live if x.task)))
-        speed = sum(it.speed for it in live)
         if tick:
-            self.graph.sample(speed)
-        value, unit = fmt_speed(speed).split() if speed else ("0.0", "KB/s")
+            self._live_speed = self.graph.sample_tasks(it.task for it in live if it.task is not None)
+        if not live:
+            self._live_speed = None
+        value, unit = fmt_speed(self._live_speed).split() if self._live_speed is not None else ("—", "KB/s")
         self.speed_label.setText(value)
         self.unit_label.setText(unit)
-        self.peak_label.setText(
-            "近 60 秒峰值  " + (fmt_speed(max(self.graph.values)) if max(self.graph.values) else "0 KB/s")
-        )
-        show = not self.table.rowCount() or not any(
-            not self.table.isRowHidden(i) for i in range(self.table.rowCount())
-        )
+        peak = max(self.graph.values)
+        self.peak_label.setText("近 60 秒峰值  " + (fmt_speed(peak) if peak else "—"))
+        row_count = self.table.rowCount()
+        visible = sum(not self.table.isRowHidden(i) for i in range(row_count))
+        show = visible == 0
+        count_text = f"显示 {visible} / {row_count} 项" if visible != row_count else f"显示 {visible} 项"
+        if self.visible_tasks.text() != count_text:
+            self.visible_tasks.setText(count_text)
         self.empty.setVisible(show)
         if show:
             if self.search.text().strip():
                 self.empty_text.setText("没有匹配的文件")
                 self.empty_hint.setText("换个关键词，或清空搜索框")
+            elif self.type_filter.currentData():
+                self.empty_text.setText("此文件类型暂无任务")
+                self.empty_hint.setText("选择「全部类型」查看当前状态下的任务")
             elif self.section:
                 self.empty_text.setText("这一分类暂无任务")
                 self.empty_hint.setText("点击左侧「全部任务」查看完整列表")
@@ -1161,6 +1295,7 @@ class MainWindow(RecoveryControls, QMainWindow):
             elif c == 5:
                 cell.setToolTip(routes.MODES[routes.mode_of(it.proxy)] + "\n" + (it.error or it.status))
         self.filter_row(row)
+        self._queue_visual_sort()
 
     # ---------- actions ----------
     def do_pick_dir(self) -> None:
@@ -1201,6 +1336,41 @@ class MainWindow(RecoveryControls, QMainWindow):
             self.do_add()
         else:
             QMessageBox.information(self, "提示", "剪贴板里没有 http 链接")
+
+    def open_video(self):
+        if self._closing:
+            return None
+        if self.video_dialog is None:
+            dlg = VideoDialog(self, self.runner, self._video_destination)
+            dlg.direct_requested.connect(self._add_video_direct)
+            self.video_dialog = dlg
+        dlg = self.video_dialog
+        if not dlg.running and not dlg.isVisible():
+            dlg.consent.setChecked(False)
+            try:
+                initial, _ = manual_video_link(self.e_url.text())
+            except ValueError:
+                initial = ""
+            if initial:
+                dlg.url_field.setText(initial)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        dlg.url_field.setFocus()
+        return dlg
+
+    def _add_video_direct(self, url):
+        self.e_url.setText(url)
+        self.do_add()  # Existing naming, file categories, proxy, queue and recovery.
+
+    def _video_destination(self, url):
+        proxy = self.selected_proxy()
+        base = Path(self.e_dir.text().strip() or str(self.download_dir))
+        source_name = safe_filename(unquote(urlsplit(url).path.rsplit("/", 1)[-1]) or "video.m3u8")
+        name = safe_filename(Path(source_name).stem + ".ts")
+        if self.cb_cat.isChecked():
+            base = base / _category(name)
+        return self._unique_for_items(base / name), proxy
 
     def open_batch(self, text="", from_page=False):
         if self.batch_dialog is not None and self.batch_dialog.isVisible():
@@ -1261,14 +1431,31 @@ class MainWindow(RecoveryControls, QMainWindow):
     def _external_add(self, payload: dict) -> dict:
         """由本地 API 的后台线程调用；转到 Qt 主线程并等待结果。"""
         fut: Future = Future()
+        if payload.get("_operation") == "prepare":
+            deadline = handoff.prepare_deadline(payload)
+            self.bridge.external_added.emit({**payload, "_prepare_deadline": deadline}, fut)
+            try:
+                return fut.result(timeout=max(0, deadline - time.monotonic() + handoff.REPLY_GRACE))
+            except TimeoutError:
+                fut.cancel()
+                return {"ok": False, "error": "handoff preflight timed out", "status_code": 408}
         self.bridge.external_added.emit(payload, fut)
         return fut.result(timeout=10)
+
+    def _on_handoff_preflight(self, request, failure) -> None:
+        self.handoff_gate.finish(request, failure)
 
     def _on_external_add(self, payload: dict, fut: Future) -> None:
         if fut.done() or self._closing:
             return
         try:
-            if payload.get("_operation") in ("prepare", "start", "discard"):
+            if payload.get("_operation") == "prepare":
+                deadline = payload.get("_prepare_deadline")
+                if deadline is None:
+                    deadline = handoff.prepare_deadline(payload)
+                self.handoff_gate.begin(payload, fut, deadline)
+                return
+            if payload.get("_operation") in ("start", "discard"):
                 fut.set_result(handoff.receive(self, payload, Item))
                 return
             if payload.get("_operation") == "batch":
@@ -1665,17 +1852,8 @@ class MainWindow(RecoveryControls, QMainWindow):
             label.setTextFormat(Qt.PlainText)
         for w in (name, info, path, url, message):
             box.addWidget(w)
-        header = self._label("当前分段", "strong")
-        box.addWidget(header)
-        listview = QTableWidget(0, 4)
-        listview.verticalHeader().hide()
-        listview.setShowGrid(False)
-        listview.setHorizontalHeaderLabels(["连接", "本段已下载", "本段大小", "本段均速"])
-        listview.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        listview.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        listview.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        listview.verticalHeader().setDefaultSectionSize(34)
-        box.addWidget(listview, 1)
+        segments = SegmentPanel(dlg)
+        box.addWidget(segments, 1)
 
         def refresh():
             name.setText(
@@ -1684,7 +1862,6 @@ class MainWindow(RecoveryControls, QMainWindow):
             if str(it.dest) != path.text():
                 path.setText(str(it.dest))
             active = it.task.connections if it.task else 0
-            lanes = it.task.lanes if it.task else ()
             info.setText(
                 f"{it.status}    {fmt_bytes(it.done)} / {fmt_bytes(it.total) if it.total else '未知'}"
                 f"    {fmt_speed(it.speed)}    活动连接 {active} / {it.conns}"
@@ -1693,17 +1870,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 f"网络  {routes.describe(it.proxy, it.url)}     校验  {it.checksum or '未设置'}"
                 + ("\n" + it.error if it.error else "")
             )
-            header.setText(
-                "当前分段"
-                if lanes
-                else ("单连接传输" if active and not it.task.range_ok else "暂无活动分段")
-            )
-            listview.setRowCount(len(lanes))
-            for r, (number, received, length, speed) in enumerate(lanes):
-                for c, value in enumerate(
-                    (f"#{number:02}", fmt_bytes(received), fmt_bytes(length), fmt_speed(speed))
-                ):
-                    listview.setItem(r, c, QTableWidgetItem(value))
+            segments.set_task(it.task)
 
         timer = QTimer(dlg)
         timer.timeout.connect(refresh)
@@ -1714,10 +1881,15 @@ class MainWindow(RecoveryControls, QMainWindow):
         dlg.deleteLater()
 
     def closeEvent(self, event):
+        if self.video_dialog is not None and self.video_dialog.defer_parent_close():
+            event.ignore()
+            return
         self._timer.stop()
         self._pulse.stop()
+        self._visual_sort_timer.stop()
         self.network_timer.stop()
         self._closing = True
+        self.handoff_gate.close()
         # Pause downloads before the HTTP listener's blocking shutdown.
         for it in self.items:
             it.resume_on_open = it.status in recovery.ACTIVE + recovery.WAITING + ("排队",)
@@ -1749,7 +1921,7 @@ def main() -> int:
         try:
             import ctypes
 
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AeroGet.Downloader")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AeroGet.Independent.V10")
         except Exception:  # noqa: BLE001
             pass
     app = QApplication.instance() or QApplication([])

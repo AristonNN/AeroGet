@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Optional
@@ -18,7 +19,7 @@ MAX_BODY = 16 * 1024
 
 def api_config_path() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home())
-    return Path(base) / "myidm-v07-dev" / "api.json"
+    return Path(base) / "myidm-v10-independent" / "api.json"
 
 
 def load_or_create_api_config() -> dict:
@@ -187,6 +188,7 @@ class _Handler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self) -> None:  # noqa: N802
+        received_at = time.monotonic()
         ok, origin = self._check_origin()
         if not ok:
             return
@@ -217,8 +219,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path.startswith("/handoff/"):
             payload = {
                 "_operation": path.rsplit("/", 1)[1],
+                "_received_at": received_at,
                 "ticket": payload.get("ticket"),
-                "url": payload.get("url"),
+                **({"url": payload["url"]} if "url" in payload else {}),
             }
         elif path == "/batch":
             urls = payload.get("urls")

@@ -1,46 +1,24 @@
-# AeroGet v0.7.0-dev
+# AeroGet v1.0.0
 
-Windows 本地开发副本。在解压后的根目录运行，桌面快捷方式仍指向已安装版本。开发版使用独立配置和本机端口，不导入已安装版的队列。
+## Windows x64 免安装版
 
-## 启动与测试
+把 ZIP 解压到一个独立文件夹，双击 AeroGet.exe。请保留同级的 _internal 文件夹；不要只复制 EXE。免安装版不需要另装 Python 或 PySide6，不修改已有 AeroGet 安装、快捷方式或浏览器扩展登记。
 
-使用已安装 PySide6 的 Python 3.11 或更新版本。验证环境是 Windows、Python 3.14 和 PySide6 6.12。先在解压根目录运行离线测试，再按需启动开发界面。
+如从源码运行，应在包含 myidm 的根目录，用有 PySide6 的 Python 执行 python -B -m myidm。源代码命令行帮助为 python -B -m myidm.cli --help；此免安装 ZIP 以 GUI 为入口，不含单独 CLI 可执行文件。
 
-```powershell
-python -B -X utf8 verify_dev.py
-python -B -m myidm
-```
+## 下载范围
 
-## 批量下载与 Edge
+- 普通直接文件链接及批量列表；分段和续传取决于服务器是否支持 Range。
+- 在你有权下载的前提下，支持无需登录的 MP4/WebM 直链；原格式保存，不转码。
+- HLS 仅支持普通、未加密的 MPEG-TS 点播（.m3u8），按顺序保存为 .ts；不支持 DRM/加密 HLS、登录或会员鉴权、直播、DASH、fMP4 HLS、从受保护网页提取媒体。不要输入账号、Cookie 或解密材料。
+- 本 ZIP 不包含 FFmpeg，也不是转码工具。
 
-「批量下载」支持按行或空格粘贴多个地址。也可使用主界面输入框、剪贴板按钮或拖入多行文本。点击扩展的「提取当前页链接」可把候选项发送到桌面端。筛选后仅加入当前可见并已勾选的任务。批量任务不套用单个文件的校验值、Cookie 或其他自定义请求头。
+## 独立配置与旧版
 
-[本版操作与验收](CHANGELOG-v0.7.0-dev.md) · [Edge 设置和权限](extension/README.md)
+队列、API 配置、外观 INI、待交接及防重记录保存在 %APPDATA%\myidm-v10-independent。APPDATA 未设置时，使用用户主目录下的同名文件夹。首次启动创建新配置，不导入 v0.9 或其他已安装版的队列。默认下载输出仍是用户的 Downloads；如需完全分开下载文件，请在「下载设置」中选择另一个输出目录。不要分享配置目录、API token 或真实队列。
 
-使用独立测试配置复现浏览器联测时需要本机安装 Microsoft Edge 和 Python Playwright。可在解压根目录执行 `python -B -X utf8 verify_edge.py`。测试脚本创建临时配置、测试队列和仅限回环地址的文件服务，结束后清理。
+## 验收边界
 
-## 既有网络与恢复机制
+这是 Windows 桌面范围的候选包（RC），应用内部版本仍为 v1.0.0。真实站点 ZIP/PDF 经 Edge 自动接管未通过本次验收：同一环境下，无扩展的 Edge 基线下载也未成功，不能据此定位到扩展。自动接管继续默认关闭；离线与回环测试不替代实站验收。本次不安装、不重新登记旧扩展，也不改变代理设置。
 
-[代理模式、恢复行为和已知限制](CHANGELOG-v0.6.0-dev.md) · [v0.5 恢复机制](CHANGELOG-v0.5.0.md)
-
-下载设置中的「新任务网络」可以选择直连、跟随系统代理、手动 HTTP 或手动 SOCKS5。命令行使用 `python -m myidm.cli --help` 查看参数。默认直连，`--proxy system` 使用 Windows 静态代理。命令行中断后以原参数重新执行可核实断点，自动等待和调度由桌面队列提供。
-
-## 配置
-
-- 队列：`%APPDATA%\myidm-v07-dev\queue.json`
-- 本地 API Token/端口：`%APPDATA%\myidm-v07-dev\api.json`
-- 左下角「下载设置」管理下载目录、并发上限、代理、分类、请求头及限速。主题单独保存到 `appearance.ini`。
-- 保存的队列可能包含明文代理凭据和手动输入的请求头，分享软件时请勿附上 `%APPDATA%\myidm-v07-dev`。
-
-## 既有功能
-
-- 粘贴链接 / 从剪贴板添加
-- 每个任务的连接上限可选 1–32。起始最多 8 路，根据文件大小、吞吐量和错误情况调整。分段下载和断点续传要求服务端支持 Range。
-- 多任务队列（默认同时 5 个）
-- Windows 系统代理、HTTP 和 SOCKS5 代理
-- Cookie / Referer / User-Agent / 自定义 Header
-- 全局与单任务限速
-- SHA256 / MD5 校验
-- 按类型分类
-- 下载完成后打开选中文件所在文件夹
-- 产品图标：`assets/aeroget.ico` / `assets/aeroget-*.png`（窗口、任务栏、扩展和桌面快捷方式共用）
+[版本变化](CHANGELOG-v1.0.0.md) · [第三方许可](THIRD-PARTY-NOTICES.md)
