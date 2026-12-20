@@ -3,19 +3,21 @@
 An accepted media manifest is complete and unencrypted at the manifest layer.
 The downloader still must validate each response and its MPEG-TS container.
 """
+
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from ipaddress import IPv4Address, IPv6Address
-import re
 from urllib.parse import unquote, urljoin, urlsplit
 
+from .media_url import public_query
 
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 MAX_SEGMENTS = 12_000
 MAX_VARIANTS = 100
-MAX_URL = 2048
+MAX_URL = 4096
 
 
 class ManifestError(ValueError):
@@ -28,12 +30,21 @@ class Manifest:
     segments: tuple[str, ...] = ()
     # (first segment index, total EXTINF seconds); present only when opt-in and discontinuous.
     epochs: tuple[tuple[int, float], ...] = ()
+    labels: tuple[str, ...] = ()
 
 
 # Metadata which cannot change the storage format or introduce a second URL.
 _VARIANT_ATTRS = {
-    "BANDWIDTH", "AVERAGE-BANDWIDTH", "RESOLUTION", "CODECS",
-    "FRAME-RATE", "VIDEO-RANGE", "HDCP-LEVEL", "CLOSED-CAPTIONS", "PROGRAM-ID", "NAME",
+    "BANDWIDTH",
+    "AVERAGE-BANDWIDTH",
+    "RESOLUTION",
+    "CODECS",
+    "FRAME-RATE",
+    "VIDEO-RANGE",
+    "HDCP-LEVEL",
+    "CLOSED-CAPTIONS",
+    "PROGRAM-ID",
+    "NAME",
 }
 _REJECT = {
     "#EXT-X-KEY": "仅支持未加密点播，密钥、DRM 和鉴权不受支持。",
@@ -58,9 +69,7 @@ _REJECT = {
 # traversal encodings and double encoding that can resolve differently upstream.
 _PATH = re.compile(r"[A-Za-z0-9._~%!$&'()+,;=@:/-]*\Z")
 _BAD_PERCENT = re.compile(r"%(?![0-9a-fA-F]{2})")
-_AMBIGUOUS_PERCENT = re.compile(
-    r"%(?:[01][0-9a-f]|7f|2e|2f|5c|25|3f|23|3a|40)", re.IGNORECASE
-)
+_AMBIGUOUS_PERCENT = re.compile(r"%(?:[01][0-9a-f]|7f|2e|2f|5c|25|3f|23|3a|40)", re.IGNORECASE)
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _INT = re.compile(r"[0-9]{1,12}\Z")
 _SECONDS = re.compile(r"[0-9]{1,7}(?:\.[0-9]{1,9})?\Z")
@@ -96,12 +105,14 @@ def _parts(text: str):
         _fail("HLS 地址为空或超出允许长度。")
     if not text.isascii() or any(ord(x) < 33 or ord(x) == 127 for x in text):
         _fail("HLS 地址包含空格、不安全字符或未编码文字。")
-    if "\\" in text or "#" in text or "?" in text:
-        _fail("不接管带反斜线、查询参数或片段的 HLS 地址。")
+    if "\\" in text or "#" in text:
+        _fail("不接管带反斜线或片段的 HLS 地址。")
     try:
         parts = urlsplit(text)
     except ValueError:
         _fail("无法解析 HLS 地址。")
+    if not public_query(parts.query):
+        _fail("地址带有鉴权或不支持的参数，未发送请求。")
     _checked_path(parts.path)
     return parts
 
@@ -122,8 +133,12 @@ def _absolute(text: str) -> str:
             IPv6Address(host)
         elif all(c.isdigit() or c == "." for c in host):
             IPv4Address(host)
-        elif (len(host) > 253 or not all(_LABEL.fullmatch(d) for d in host.split("."))
-              or re.fullmatch(r"0x[0-9a-f]+", host) or re.search(r"(?:^|\.)0x[0-9a-f]+(?:\.|$)", host)):
+        elif (
+            len(host) > 253
+            or not all(_LABEL.fullmatch(d) for d in host.split("."))
+            or re.fullmatch(r"0x[0-9a-f]+", host)
+            or re.search(r"(?:^|\.)0x[0-9a-f]+(?:\.|$)", host)
+        ):
             _fail("HLS 主机名不合法。")
     except (ValueError, AttributeError):
         _fail("HLS 主机或端口无效。")
@@ -151,13 +166,13 @@ def _attributes(text: str | None) -> dict[str, str]:
         pos = match.end()
         if key in attrs:
             _fail("HLS 属性重复。")
-        if text[pos:pos + 1] == '"':
+        if text[pos : pos + 1] == '"':
             if key == "PROGRAM-ID":
                 _fail("HLS PROGRAM-ID 必须是十进制整数。")
             end = text.find('"', pos + 1)
             if end < 0:
                 _fail("HLS 引号不完整。")
-            val, pos = text[pos + 1:end], end + 1
+            val, pos = text[pos + 1 : end], end + 1
         else:
             if key == "NAME":
                 _fail("HLS NAME 只接受引号包围的标签。")
@@ -177,7 +192,7 @@ def _attributes(text: str | None) -> dict[str, str]:
         pos += 1
 
 
-def _quality(raw: str | None) -> tuple[int, int]:
+def _quality(raw: str | None) -> tuple[int, int, int]:
     attrs = _attributes(raw)
     if any(k in attrs for k in ("AUDIO", "VIDEO", "SUBTITLES")):
         _fail("分离音轨、字幕和备用画面不受支持。")
@@ -208,7 +223,7 @@ def _quality(raw: str | None) -> tuple[int, int]:
         if not m or int(m[1]) == 0 or int(m[2]) == 0:
             _fail("HLS 清晰度的尺寸不合法。")
         area = int(m[1]) * int(m[2])
-    return area, bandwidth
+    return area, bandwidth, int(m[2]) if area else 0
 
 
 def parse_hls(data: bytes, base_url: str, *, allow_discontinuities=False) -> Manifest:
@@ -227,7 +242,7 @@ def parse_hls(data: bytes, base_url: str, *, allow_discontinuities=False) -> Man
     if lines[0] != "#EXTM3U":
         _fail("不是标准的 HLS 清单。")
 
-    master: list[tuple[tuple[int, int], str]] = []
+    master: list[tuple[tuple[int, int, int], str]] = []
     segments: list[str] = []
     seen = set()
     pending = None
@@ -263,7 +278,13 @@ def parse_hls(data: bytes, base_url: str, *, allow_discontinuities=False) -> Man
         tag, colon, raw = line.partition(":")
         value = raw if colon else None
         if tag == "#EXT-X-DISCONTINUITY" and allow_discontinuities:
-            if value is not None or pending is not None or mode != "media" or not segments or starts[-1] == len(segments):
+            if (
+                value is not None
+                or pending is not None
+                or mode != "media"
+                or not segments
+                or starts[-1] == len(segments)
+            ):
                 _fail("HLS 时间线断点位置不合法。")
             if len(starts) >= 512:
                 _fail("HLS 时间线组超过上限。")
@@ -329,8 +350,11 @@ def parse_hls(data: bytes, base_url: str, *, allow_discontinuities=False) -> Man
             else:
                 attrs = _attributes(value)
                 off = attrs.get("TIME-OFFSET", "").removeprefix("-")
-                if (not _SECONDS.fullmatch(off) or set(attrs) - {"TIME-OFFSET", "PRECISE"}
-                        or attrs.get("PRECISE", "NO") not in ("YES", "NO")):
+                if (
+                    not _SECONDS.fullmatch(off)
+                    or set(attrs) - {"TIME-OFFSET", "PRECISE"}
+                    or attrs.get("PRECISE", "NO") not in ("YES", "NO")
+                ):
                     _fail("HLS 开始播放偏移标签不合法。")
         else:
             _fail("HLS 清单含有未支持的标签，无法确认是普通点播。")
@@ -338,7 +362,11 @@ def parse_hls(data: bytes, base_url: str, *, allow_discontinuities=False) -> Man
         _fail("HLS 清单末尾缺少一个地址。")
     if master:
         master.sort(key=lambda item: item[0], reverse=True)
-        return Manifest(variants=tuple(dict.fromkeys(uri for _, uri in master)))
+        choices = {}
+        for (_, bps, height), uri in master:
+            label = f"{height}p" if height else "视频"
+            choices.setdefault(uri, f"{label} · {bps / 1000:.0f} kbps")
+        return Manifest(variants=tuple(choices), labels=tuple(choices.values()))
     if not ended or not segments:
         _fail("未给出完整的 HLS 点播结束标记，不接管直播或未完成清单。")
     if starts[-1] == len(segments):

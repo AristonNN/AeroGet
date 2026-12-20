@@ -8,7 +8,7 @@ import platform
 import sys
 
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 
 
 def _report_option(args: list[str]) -> Path | None:

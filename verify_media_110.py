@@ -1,0 +1,350 @@
+"""Local fixtures only. Run with -B -X utf8. --edge also starts an isolated headless Edge."""
+
+import asyncio
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from myidm.core import proxy
+from myidm.core.dash import DashError, download_dash, parse_mpd
+from myidm.core.hls_download import download_clear_mp4, download_hls
+from myidm.core.hls_remux import Remuxer
+from myidm.core.local_api import LocalApiServer
+
+ROOT = Path(__file__).resolve().parent
+launcher = runpy.run_path(str(ROOT / "Start-Integrated-Preview.py"))
+
+
+class Files(SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.server.hits.append(self.path)
+        if self.server.relay:
+            assert self.path.startswith(self.server.origin + "/"), self.path
+            self.path = self.path[len(self.server.origin) :]
+        super().do_GET()
+
+
+def fixture(root, exe):
+    def run(*args):
+        subprocess.run(
+            [str(exe), "-hide_banner", "-loglevel", "error", "-nostdin", *args],
+            check=True,
+            cwd=root,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=25,
+        )
+
+    for height in [90, 180]:
+        run(
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=size={height * 16 // 9}x{height}:rate=24",
+            "-t",
+            "3",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-g",
+            "24",
+            "-pix_fmt",
+            "yuv420p",
+            f"v{height}.mp4",
+        )
+    run("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "3", "-c:a", "aac", "a.m4a")
+    for h in (90, 180):
+        run("-i", f"v{h}.mp4", "-i", "a.m4a", "-c", "copy", "-movflags", "+faststart", f"movie{h}.mp4")
+        run("-i", f"movie{h}.mp4", "-c", "copy", "-f", "mpegts", f"clip{h}.ts")
+        (root / f"sub{h}.m3u8").write_text(
+            f"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:3,\nclip{h}.ts?v=5\n#EXT-X-ENDLIST\n", "ascii"
+        )
+    (root / "main.m3u8").write_text(
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=320x180\nsub180.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=160x90\nsub90.m3u8?v=2\n",
+        "ascii",
+    )
+    (root / "main.mpd").write_text(
+        """<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT3S" type="static">
+      <Period><AdaptationSet mimeType="video/mp4" codecs="avc1.64001e">
+      <Representation id="hi" height="180" bandwidth="500000"><BaseURL>v180.mp4</BaseURL></Representation>
+      <Representation id="lo" height="90" bandwidth="200000"><BaseURL>v90.mp4?v=2</BaseURL></Representation>
+      </AdaptationSet><AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">
+      <Representation id="a" bandwidth="64000"><BaseURL>a.m4a</BaseURL></Representation>
+      </AdaptationSet></Period></MPD>""",
+        "ascii",
+    )
+    run(
+        "-i",
+        "movie180.mp4",
+        "-c",
+        "copy",
+        "-f",
+        "dash",
+        "-seg_duration",
+        "1",
+        "-use_timeline",
+        "1",
+        "fragmented.mpd",
+    )
+    (root / "index.html").write_text(
+        '<iframe style="width:680px;height:440px" src="/frame.html"></iframe><script>fetch("/main.mpd?v=1");fetch("/main.m3u8?v=2");fetch("/ignore.mp4?token=secret")</script>',
+        "ascii",
+    )
+    (root / "frame.html").write_text(
+        '<video controls muted autoplay loop width="560" src="/movie180.mp4?v=4"></video>', "ascii"
+    )
+
+
+def inspect(exe, path, height):
+    result = subprocess.run(
+        [str(exe), "-hide_banner", "-protocol_whitelist", "file", "-i", str(path), "-f", "null", "-"],
+        capture_output=True,
+        timeout=12,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    assert (
+        result.returncode == 0
+        and b"Video: h264" in result.stderr
+        and b"Audio: aac" in result.stderr
+        and f"{height * 16 // 9}x{height}".encode() in result.stderr
+    ), result.stderr[-1100:]
+
+
+async def integration(root, web, source, exe, remuxer, origin):
+    async def choose(labels):
+        assert len(labels) == 2 and "90p" in labels[1], labels
+        return 1
+
+    for task, name, params, h in [
+        (download_clear_mp4, "movie180.mp4?v=4", {}, 180),
+        (download_hls, "main.m3u8?v=2", dict(choose=choose), 90),
+        (download_dash, "main.mpd?v=1", dict(choose=choose), 90),
+        (download_dash, "fragmented.mpd", {}, 180),
+    ]:
+        target = root / (name.split("?")[0] + ".mp4")
+        await task(source + "/" + name, target, local_remux=remuxer, **params)
+        inspect(exe, target, h)
+        print("PASS", name, h, "H.264 + AAC", flush=True)
+    assert "/clip90.ts?v=5" in origin.hits and "/clip180.ts?v=5" not in origin.hits
+    broken=(web/"main.mpd").read_text("utf8").replace("PT3S","PT10S")
+    (web/"short.mpd").write_text(broken,"utf8")
+    from myidm.core.hls_remux import RemuxError
+    try:
+        await download_dash(source+"/short.mpd",root/"short.mp4",local_remux=remuxer)
+    except RemuxError:
+        pass
+    else:
+        raise AssertionError("accepted short movie")
+    assert not (root/"short.mp4").exists() and not list(root.glob(".aeroget-*"))
+    print("PASS short movie rejected and temporary files cleaned",flush=True)
+    before = len(origin.hits)
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(Files, directory=str(web))) as proxyserver:
+        proxyserver.hits = []
+        proxyserver.relay = True
+        proxyserver.origin = source
+        threading.Thread(target=proxyserver.serve_forever, daemon=True).start()
+        try:
+            with patch.object(
+                proxy,
+                "windows_settings",
+                return_value=proxy.WindowsSettings(f"127.0.0.1:{proxyserver.server_port}"),
+            ):
+                saved = await download_dash(
+                    source + "/main.mpd", root / "proxy.mp4", proxy="system", local_remux=remuxer
+                )
+                inspect(exe, saved, 180)
+                assert len(proxyserver.hits) == 3 and len(origin.hits) == before, proxyserver.hits
+        finally:
+            proxyserver.shutdown()
+    with patch.object(proxy, "windows_settings", side_effect=proxy.Unavailable("offline")):
+        try:
+            await download_dash(
+                source + "/main.mpd", root / "offline.mp4", proxy="system", local_remux=remuxer
+            )
+        except proxy.Unavailable:
+            pass
+        else:
+            raise AssertionError
+    assert len(origin.hits) == before and not (root / "offline.mp4").exists()
+    print("PASS system proxy manifest + both tracks, disabled never direct", flush=True)
+    raw = (web / "main.mpd").read_bytes()
+    for bad in (
+        raw.replace(b"<Period>", b"<Period><ContentProtection/>"),
+        raw.replace(b"static", b"dynamic"),
+        b"<!DOCTYPE MPD>" + raw,
+    ):
+        try:
+            parse_mpd(bad, source + "/bad.mpd")
+        except DashError:
+            pass
+        else:
+            raise AssertionError
+    requests = []
+    service = LocalApiServer(
+        "test", 0, lambda _: None, on_video=lambda u, r: requests.append(u) or (202, dict(accepted=True))
+    )
+    data = dict(url=source + "/main.mpd?q=720", authorized=True, request_id="a" * 32)
+    assert service.accept_video(data)[0] == 202 and service.accept_video(data)[1]["duplicate"]
+    assert service.accept_video({**data, "url": source + "/main.mpd?token=secret"})[0] == 400
+    assert service.accept_video({**data, "headers": {}})[0] == 400 and len(requests) == 1
+    print("PASS protected/dynamic/DTD MPD rejected, duplicate and credential guards", flush=True)
+
+
+def edge(root, web, source, exe, digest):
+    from playwright.sync_api import sync_playwright
+    from PySide6.QtWidgets import QApplication
+
+    from myidm import ui
+
+    browser_env = dict(os.environ)
+    os.environ.update(
+        HOME=str(root),
+        USERPROFILE=str(root),
+        APPDATA=str(root),
+        LOCALAPPDATA=str(root),
+        QT_QPA_PLATFORM="offscreen",
+        AEROGET_HLS_LOCAL_FFMPEG=str(exe),
+        AEROGET_HLS_LOCAL_FFMPEG_SHA256=digest,
+    )
+    app = QApplication.instance() or QApplication([])
+    win = ui.MainWindow()
+    win.show()
+    dest = root / "received"
+    dest.mkdir()
+    assert win._queue_file().is_relative_to(root) and not win.items
+    win.e_dir.setText(str(dest))
+    win.cb_cat.setChecked(False)
+    ext = ROOT / "myidm" / "extension"
+    port, token = win.api_server.port, win.api_token
+
+    def drive():
+        with sync_playwright() as pw:
+            ctx = pw.chromium.launch_persistent_context(
+                root / "edge",
+                headless=True,
+                env=browser_env,
+                executable_path=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                args=[
+                    "--no-first-run",
+                    "--disable-sync",
+                    "--no-default-browser-check",
+                    "--disable-background-networking",
+                    "--no-proxy-server",
+                    "--disable-extensions-except=" + str(ext),
+                    "--load-extension=" + str(ext),
+                ],
+                timeout=20000,
+            )
+            try:
+                agent = next(iter(ctx.service_workers), None) or ctx.wait_for_event(
+                    "serviceworker", timeout=8000
+                )
+                prefix = agent.url.rsplit("/", 1)[0]
+                opts = ctx.pages[0]
+                opts.set_default_timeout(5000)
+                opts.goto(prefix + "/options.html")
+                opts.fill("#port", str(port))
+                opts.fill("#token", token)
+                opts.click("#save")
+                opts.get_by_text("配对已保存", exact=False).wait_for()
+                print("PASS paired Edge", ctx.browser.version, flush=True)
+                page = ctx.new_page()
+                page.set_default_timeout(6500)
+                page.goto(source + "/")
+                frame = page.frames[-1]
+                frame.locator("video").evaluate("(v)=>v.play()")
+                trigger = frame.locator('aside[aria-label="AeroGet 播放器下载"]')
+                trigger.wait_for(state="visible")
+                assert not list(dest.iterdir())
+                trigger.click()
+
+                def await_result(name):
+                    until = time.monotonic() + 14
+                    while time.monotonic() < until:
+                        target = dest / name
+                        if target.exists():
+                            return target
+                        page.wait_for_timeout(100)
+                    raise AssertionError((name, [x.name for x in dest.iterdir()]))
+
+                result = await_result("movie180.mp4")
+                assert result.read_bytes() == (web / result.name).read_bytes()
+                print("PASS iframe click -> desktop exact MP4", flush=True)
+                popup = ctx.new_page()
+                popup.set_default_timeout(6000)
+                popup.goto(prefix + "/popup.html")
+                page.bring_to_front()
+                popup.evaluate('document.getElementById("rescan").click()')
+                popup.wait_for_function('document.querySelectorAll("#sources li").length>=3')
+                popup.bring_to_front()
+                titles = popup.locator("#sources li").all_inner_texts()
+                assert len(titles) == 3 and not any("ignore.mp4" in t or "secret" in t for t in titles), (
+                    titles
+                )
+                print("PASS popup MP4 + HLS + DASH, token source excluded", flush=True)
+                popup.locator("#sources li").filter(has_text="main.mpd").get_by_role("button").click()
+                popup.get_by_text("已接单", exact=False).first.wait_for()
+                inspect(exe, await_result("main.mp4"), 90)
+                print("PASS Edge -> choose DASH 90p -> MP4 with AAC", flush=True)
+            finally:
+                ctx.close()
+
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(drive)
+            shown = set()
+            while not job.done():
+                app.processEvents()
+                dlg = win.video_dialog
+                if dlg and dlg.quality.isVisible():
+                    assert dlg.quality.count() == 2 and "90p" in dlg.quality.itemText(1)
+                    dlg.quality.setCurrentIndex(1)
+                    dlg.confirm_quality.click()
+                if dlg and dlg.status_line.text() not in shown:
+                    line = dlg.status_line.text()
+                    shown.add(line)
+                    if "失败" in line:
+                        print("desktop", line, flush=True)
+                time.sleep(0.01)
+            job.result()
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def main():
+    with tempfile.TemporaryDirectory(dir=ROOT.parent, prefix="aeroget-test-") as temp:
+        root = Path(temp).resolve()
+        web = root / "web"
+        web.mkdir()
+        binary, digest, _ = launcher["ffmpeg_source"](None, None)
+        exe = launcher["private_ffmpeg"](root, binary, digest)
+        fixture(web, exe)
+        with ThreadingHTTPServer(("127.0.0.1", 0), partial(Files, directory=str(web))) as origin:
+            origin.hits = []
+            origin.relay = False
+            threading.Thread(target=origin.serve_forever, daemon=True).start()
+            source = "http://127.0.0.1:" + str(origin.server_port)
+            try:
+                if "--edge" in sys.argv:
+                    edge(root, web, source, exe, digest)
+                else:
+                    asyncio.run(integration(root, web, source, exe, Remuxer(exe, digest), origin))
+            finally:
+                origin.shutdown()
+
+
+if __name__ == "__main__":
+    main()

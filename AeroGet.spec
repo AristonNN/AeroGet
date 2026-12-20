@@ -98,15 +98,15 @@ for dst, src, typ in analysis.binaries:
     clean_binaries.append((dst, src, typ))
 
 version = VSVersionInfo(
-    ffi=FixedFileInfo(filevers=(1, 0, 1, 0), prodvers=(1, 0, 1, 0),
+    ffi=FixedFileInfo(filevers=(1, 1, 0, 0), prodvers=(1, 1, 0, 0),
                       mask=0x3F, flags=0, OS=0x40004, fileType=1, subtype=0, date=(0, 0)),
     kids=[StringFileInfo([StringTable("040904B0", [
         StringStruct("FileDescription", "AeroGet - Download Manager"),
-        StringStruct("FileVersion", "1.0.1"),
+        StringStruct("FileVersion", "1.1.0"),
         StringStruct("InternalName", "AeroGet"),
         StringStruct("OriginalFilename", "AeroGet.exe"),
         StringStruct("ProductName", "AeroGet"),
-        StringStruct("ProductVersion", "1.0.1"),
+        StringStruct("ProductVersion", "1.1.0"),
     ])]), VarFileInfo([VarStruct("Translation", [0x0409, 1200])])],
 )
 pyz = PYZ(analysis.pure)

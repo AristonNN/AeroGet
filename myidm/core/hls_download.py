@@ -1,4 +1,5 @@
 """Download unencrypted MPEG-TS VOD; local discontinuity remux is explicitly opt-in."""
+
 from __future__ import annotations
 
 import asyncio
@@ -10,13 +11,29 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import net, proxy as routes
-from .hls_manifest import MAX_MANIFEST_BYTES, MAX_SEGMENTS, MAX_URL, Manifest, ManifestError, parse_hls
-from .hls_remux import MAX_BYTES, RemuxError, Remuxer, remux_local, verified_mp4, check_clear_mp4
+from . import net
+from . import proxy as routes
+from .hls_manifest import (
+    MAX_MANIFEST_BYTES,
+    MAX_SEGMENTS,
+    MAX_URL,
+    Manifest,
+    ManifestError,
+    parse_hls,
+)
+from .hls_remux import (
+    MAX_BYTES,
+    Remuxer,
+    RemuxError,
+    check_clear_mp4,
+    remux_local,
+    verified_mp4,
+)
+from .media_url import public_query
 
 MAX_MANIFEST_REQUESTS = 4
 MAX_SEGMENT_BYTES = 64 * 1024 * 1024
-MAX_TOTAL_BYTES = 8 * 1024 ** 3
+MAX_TOTAL_BYTES = 8 * 1024**3
 MANIFEST_TIMEOUT = 45
 SEGMENT_TIMEOUT = 120
 DOWNLOAD_TIMEOUT = 4 * 60 * 60
@@ -29,20 +46,32 @@ class HLSDownloadError(RuntimeError):
 
 
 def _parts(url: str):
-    if (not isinstance(url, str) or not url or len(url) > MAX_URL or not url.isascii()
-            or any(ord(ch) < 33 or ord(ch) == 127 for ch in url) or chr(92) in url):
-        raise HLSDownloadError("HLS 下载地址无效")
-    if "?" in url or "#" in url:
-        raise HLSDownloadError("暂不支持带查询参数、鉴权或片段的 HLS 地址")
+    if (
+        not isinstance(url, str)
+        or not url
+        or len(url) > MAX_URL
+        or not url.isascii()
+        or any(ord(ch) < 33 or ord(ch) == 127 for ch in url)
+        or chr(92) in url
+    ):
+        raise HLSDownloadError("媒体地址无效")
+    if "#" in url or not public_query(url.partition("?")[2]):
+        raise HLSDownloadError("暂不支持带鉴权、特殊参数或片段的视频地址")
     try:
         p = urlsplit(url)
         port = p.port
     except ValueError:
-        raise HLSDownloadError("HLS 下载地址无效") from None
-    if (p.scheme not in ("http", "https") or not p.hostname or "@" in p.netloc
-            or port == 0 or p.netloc.endswith(":")):
-        raise HLSDownloadError("仅支持不带身份凭据的 HTTP(S) HLS 地址")
+        raise HLSDownloadError("媒体地址无效") from None
+    if (
+        p.scheme not in ("http", "https")
+        or not p.hostname
+        or "@" in p.netloc
+        or port == 0
+        or p.netloc.endswith(":")
+    ):
+        raise HLSDownloadError("仅支持不带身份凭据的 HTTP(S) 媒体地址")
     return p
+
 
 def _is_local(host: str) -> bool:
     host = host.rstrip(".").lower()
@@ -50,8 +79,11 @@ def _is_local(host: str) -> bool:
         address = ipaddress.ip_address(host)
         return not address.is_global or address.is_multicast
     except ValueError:
-        return ("." not in host or host.endswith((".localhost", ".local", ".internal"))
-                or all(c.isdecimal() or c == "." for c in host))
+        return (
+            "." not in host
+            or host.endswith((".localhost", ".local", ".internal"))
+            or all(c.isdecimal() or c == "." for c in host)
+        )
 
 
 class _CheckedRoute(routes.Route):
@@ -76,51 +108,57 @@ class _CheckedRoute(routes.Route):
 
 
 @asynccontextmanager
-async def _response(url: str, route: _CheckedRoute, *, limit: int, timeout: int, complete: bool):
+async def _response(url: str, route: _CheckedRoute, *, limit: int, timeout: int, complete: bool, dash=False):
     conn = net.Conn(url, proxy=route)
     try:
         async with asyncio.timeout(timeout):
             status, headers = await conn.request()
             if status != 200:
-                raise net.HttpError(status, "HLS 请求失败", headers)
+                raise net.HttpError(status, "媒体请求失败", headers)
             transfer = headers.get("transfer-encoding", "").strip().lower()
             coding = headers.get("content-encoding", "identity").strip().lower()
             length = headers.get("content-length")
             if coding not in ("identity", "") or transfer not in ("", "chunked"):
-                raise HLSDownloadError("HLS 响应的传输编码不受支持")
+                raise HLSDownloadError("媒体响应的传输编码不受支持")
             if transfer and length is not None:
-                raise HLSDownloadError("HLS 响应同时声明分块编码与长度")
+                raise HLSDownloadError("媒体响应同时声明分块编码与长度")
             if length is not None:
                 if len(length) > 19 or not length.isascii() or not length.isdecimal():
-                    raise HLSDownloadError("HLS 响应长度无效")
+                    raise HLSDownloadError("媒体响应长度无效")
                 if not 0 < int(length) <= limit:
-                    raise HLSDownloadError("HLS 响应超出长度限制或为空")
+                    raise HLSDownloadError("媒体响应超出长度限制或为空")
             if complete and not (transfer or length is not None):
                 raise HLSDownloadError("分片未声明可验证的 HTTP 长度或分块结束标记")
             mime = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            if mime in {"text/html", "application/xhtml+xml", "application/json", "application/dash+xml"}:
-                raise HLSDownloadError("服务器返回的是网页、鉴权提示或非 HLS 媒体")
+            if mime in {"text/html", "application/xhtml+xml", "application/json"} or (
+                mime == "application/dash+xml" and not dash
+            ):
+                raise HLSDownloadError("服务器返回了网页、鉴权提示或错误的媒体类型")
+
             async def parts() -> AsyncIterator[bytes]:
                 size = 0
                 async for chunk in net.read_stream(conn.reader, headers):
                     size += len(chunk)
                     if size > limit:
-                        raise HLSDownloadError("HLS 响应已超过大小限制")
+                        raise HLSDownloadError("媒体响应已超过大小限制")
                     route.check()
                     yield chunk
                 if not size:
-                    raise HLSDownloadError("HLS 响应为空")
+                    raise HLSDownloadError("媒体响应为空")
+
             yield conn.url, parts()
     finally:
         conn.discard()
 
 
-async def _playlist(url: str, route: _CheckedRoute, *, allow_discontinuities=False) -> Manifest:
+async def _playlist(url: str, route: _CheckedRoute, *, allow_discontinuities=False, choose=None) -> Manifest:
     visited: set[str] = set()
     for _ in range(MAX_MANIFEST_REQUESTS):
         if url in visited:
             raise HLSDownloadError("HLS 清单循环引用")
-        async with _response(url, route, limit=MAX_MANIFEST_BYTES, timeout=MANIFEST_TIMEOUT, complete=False) as (final, stream):
+        async with _response(
+            url, route, limit=MAX_MANIFEST_BYTES, timeout=MANIFEST_TIMEOUT, complete=False
+        ) as (final, stream):
             if final in visited:
                 raise HLSDownloadError("HLS 清单循环引用")
             buf = bytearray()
@@ -139,7 +177,8 @@ async def _playlist(url: str, route: _CheckedRoute, *, allow_discontinuities=Fal
             raise HLSDownloadError("HLS 清单没有可下载的分片")
         # The parser supplies only video variants in descending quality order.
         # Failing the selected variant is explicit; no automatic fallback.
-        url = manifest.variants[0]
+        index = await choose(manifest.labels) if choose and len(manifest.variants) > 1 else 0
+        url = manifest.variants[index]
     raise HLSDownloadError("HLS 清单嵌套超过限制")
 
 
@@ -155,7 +194,7 @@ class _TSFraming:
         data = self.remainder + piece
         consumed = len(data) // TS_PACKET * TS_PACKET
         for index in range(0, consumed, TS_PACKET):
-            lead, pid_high, pid_low, controls = data[index:index + 4]
+            lead, pid_high, pid_low, controls = data[index : index + 4]
             mode = (controls >> 4) & 3
             if lead != 0x47 or pid_high & 0x80 or not mode:
                 raise HLSDownloadError("分片不是完整的 188 字节 MPEG-TS 包")
@@ -179,14 +218,16 @@ def _publish(temp: Path, dest: Path) -> Path:
     """Atomically publish an already-closed file, never replacing a name."""
     for i in range(10000):
         candidate = dest if not i else dest.with_name(f"{dest.stem} ({i}){dest.suffix}")
-        if any(candidate.with_name(candidate.name + ext).exists()
-               for ext in (".part", ".idmstate", ".idmstate.bak")):
+        if any(
+            candidate.with_name(candidate.name + ext).exists()
+            for ext in (".part", ".idmstate", ".idmstate.bak")
+        ):
             continue
         try:
             if os.name == "nt":
                 os.rename(temp, candidate)  # Windows rename fails if destination exists.
             else:
-                os.link(temp, candidate)    # POSIX rename would overwrite.
+                os.link(temp, candidate)  # POSIX rename would overwrite.
         except FileExistsError:
             continue
         return candidate
@@ -239,8 +280,13 @@ async def _remux_download(plan, route, dest, local_remux, on_progress):
 
 
 async def download_hls(
-    url: str, dest: Path, *, proxy=None, on_progress: Progress | None = None,
-    local_remux: Remuxer | None = None
+    url: str,
+    dest: Path,
+    *,
+    proxy=None,
+    on_progress: Progress | None = None,
+    local_remux: Remuxer | None = None,
+    choose=None,
 ) -> Path:
     """Download clear HLS VOD; produce real MP4 only with explicitly configured offline FFmpeg."""
     dest = Path(dest)
@@ -257,7 +303,7 @@ async def download_hls(
     temp: Path | None = None
     try:
         async with asyncio.timeout(DOWNLOAD_TIMEOUT):
-            plan = await _playlist(url, route, allow_discontinuities=local_remux is not None)
+            plan = await _playlist(url, route, allow_discontinuities=local_remux is not None, choose=choose)
             dest.parent.mkdir(parents=True, exist_ok=True)
             if plan.epochs:
                 if not isinstance(local_remux, Remuxer):
@@ -323,7 +369,10 @@ async def download_clear_mp4(url: str, dest: Path, *, proxy=None, on_progress=No
     with tempfile.TemporaryDirectory(prefix=".aeroget-direct-mp4-", dir=dest.parent) as temp_dir:
         target = Path(temp_dir) / "video.mp4"
         async with asyncio.timeout(DOWNLOAD_TIMEOUT):
-            async with _response(url, route, limit=MAX_BYTES, timeout=DOWNLOAD_TIMEOUT, complete=True) as (_, stream):
+            async with _response(url, route, limit=MAX_BYTES, timeout=DOWNLOAD_TIMEOUT, complete=True) as (
+                _,
+                stream,
+            ):
                 with target.open("xb") as fd:
                     async for chunk in stream:
                         if fd.write(chunk) != len(chunk):

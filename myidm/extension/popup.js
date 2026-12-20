@@ -1,31 +1,25 @@
-const DEFAULTS = { port: 8998, token: "" };
+const DEFAULTS = { port: null, token: "", pairingVerifiedPort: null };
 const $state = document.getElementById("state");
+const NO_PAIRING = "未配对桌面端：仍可嗅探视频。要用普通下载联动，请在「设置」中填写 AeroGet「浏览器扩展」显示的实际端口和 Token，再验证并保存。";
 
 async function getConfig() {
   const stored = await chrome.storage.local.get(DEFAULTS);
-  return { port: Number(stored.port) || 8998, token: String(stored.token || "") };
+  return { port: Number(stored.port), token: String(stored.token || ""), verified: stored.pairingVerifiedPort === Number(stored.port) };
 }
 
 async function refresh() {
   const cfg = await getConfig();
   const {autoEnabled} = await chrome.storage.local.get({autoEnabled:false});
-  $state.textContent = `端口 ${cfg.port} · Token ${cfg.token ? "已设置" : "未设置"}\n自动接管${autoEnabled ? "开启" : "关闭"} · 右键可单独下载。提取后到桌面端勾选文件。`;
+  if (!cfg.port || !cfg.token) { $state.textContent = NO_PAIRING; return; }
+  $state.textContent = "端口 " + cfg.port + " · " + (cfg.verified ? "上次配对已验证，可重新测试" : "端口和 Token 已填写，尚未验证") + "\n自动接管" + (autoEnabled && cfg.verified ? "开启" : "关闭") + "。" + (cfg.verified ? "" : "到「设置」核对桌面端口并验证。");
 }
 
 async function test() {
   const cfg = await getConfig();
+  if (!cfg.port || !cfg.token) { $state.textContent = NO_PAIRING; return; }
   $state.textContent = "连接中…";
-  try {
-    const resp = await fetch(`http://127.0.0.1:${cfg.port}/ping`, {
-      redirect: "error", credentials: "omit", signal: AbortSignal.timeout(5000),
-      headers: { "X-AeroGet-Token": cfg.token }
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-    $state.textContent = `连接成功：${data.name} ${data.version}，端口 ${data.port}`;
-  } catch (err) {
-    $state.textContent = `连接失败：${err.message || err}\n请确认 AeroGet 正在运行，且设置里的端口/Token 正确。`;
-  }
+  const reply=await probeAeroConnection(cfg.port,cfg.token);
+  $state.textContent=reply.text;
 }
 
 document.getElementById("test").addEventListener("click", test);
@@ -55,7 +49,7 @@ async function extractPage() {
   button.disabled = true;
   try {
     const cfg = await getConfig();
-    if (!cfg.token) throw new Error("请先连接桌面端");
+    if (!cfg.verified || !cfg.port || !cfg.token) throw new Error("请先在扩展设置验证并保存桌面配对");
     const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
     if (!tab || !/^https?:\/\//i.test(tab.url || "")) throw new Error("请在普通网页中打开扩展");
     const [{result: urls}] = await chrome.scripting.executeScript({target: {tabId: tab.id}, func: pageLinks});

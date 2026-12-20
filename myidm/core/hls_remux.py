@@ -432,16 +432,17 @@ def _clear_mp4_tracks(path: Path) -> tuple[int, bool]:
         return audio, bool(text)
 
 
-async def check_clear_mp4(remuxer: Remuxer, path: Path) -> None:
+async def check_clear_mp4(remuxer: Remuxer, path: Path, *, expected_seconds=None, expected_height=0) -> None:
     """Decode each supported clear track; publication preserves all original bytes."""
     audio_count, has_text = await asyncio.to_thread(_clear_mp4_tracks, path)
     exe = await asyncio.to_thread(remuxer.checked_exe)
     frames = 0
+    last_video = 0.0
     source = []
     stream_headers = True
 
     def video_line(text):
-        nonlocal frames, stream_headers
+        nonlocal frames, stream_headers, last_video
         if text.startswith(("Output #", "Stream mapping:")):
             stream_headers = False
         if stream_headers and (header := _HEADER.match(text)):
@@ -451,6 +452,9 @@ async def check_clear_mp4(remuxer: Remuxer, path: Path) -> None:
             if (int(ix) != frames or not 0 <= float(pts) <= MAX_SECONDS
                     or not 1 <= int(w) <= 4096 or not 1 <= int(h) <= 2160):
                 raise RemuxError("MP4 视频帧数据不受支持。")
+            if expected_height and int(h)!=expected_height:
+                raise RemuxError("视频分辨率与所选 DASH 画质不符。")
+            last_video=float(pts)
             frames += 1
             if frames > MAX_FRAMES:
                 raise RemuxError("MP4 视频帧数超限。")
@@ -472,6 +476,9 @@ async def check_clear_mp4(remuxer: Remuxer, path: Path) -> None:
             or sum(x.startswith("Audio: aac ") for x in source)!=audio_count
             or decoded_text + opaque_legacy_text != int(has_text)):
         raise RemuxError("MP4 实际解码轨道和声明的明文格式不一致。")
+
+    if expected_seconds is not None and (audio_count!=1 or abs(last_video-expected_seconds)>.65):
+        raise RemuxError("音轨缺失或视频长度与 DASH 清单不符。")
 
     # A good default track must not hide a corrupted second language track.
     for track in range(audio_count):
@@ -496,6 +503,8 @@ async def check_clear_mp4(remuxer: Remuxer, path: Path) -> None:
         ),audio_line)
         if not samples:
             raise RemuxError("无法完整解码一条 MP4 音轨。")
+        if expected_seconds is not None and abs(samples/rate_channels[0]-expected_seconds)>.65:
+            raise RemuxError("音轨长度与 DASH 清单不符。")
     if decoded_text:
         await _proc(exe,path.parent,(
             *source_args,"-map","0:s:0","-vn","-an","-dn","-c:s","srt","-f","srt","-",

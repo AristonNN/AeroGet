@@ -1,9 +1,9 @@
-﻿param([Parameter(Mandatory=$true)][string]$VerifiedFfmpeg,
+param([Parameter(Mandatory=$true)][string]$VerifiedFfmpeg,
       [Parameter(Mandatory=$true)][string]$TrustedSha256)
 $ErrorActionPreference = 'Stop'
 $base = [Environment]::GetFolderPath('LocalApplicationData')
 if (-not $base -or -not [System.IO.Path]::IsPathRooted($base)) { throw 'No local app data directory.' }
-$root = Join-Path $base 'AeroGet-OneClick-Integrated-Preview'
+$root = Join-Path $base 'AeroGet-1.1.0-Independent'
 $paths = @{APPDATA='Roaming';LOCALAPPDATA='Local';USERPROFILE='Home';HOME='Home'}
 $envName = @('APPDATA','LOCALAPPDATA','USERPROFILE','HOME','PYTHONPATH')
 $saved = @{}

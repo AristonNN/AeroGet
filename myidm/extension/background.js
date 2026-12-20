@@ -1,5 +1,5 @@
 const MENU_ID = "aeroget-download";
-const DEFAULTS = { port: 8998, token: "" };
+const DEFAULTS = { port: null, token: "", pairingVerifiedPort: null };
 
 function createMenu() {
   chrome.contextMenus.removeAll(() => {
@@ -14,8 +14,9 @@ function createMenu() {
 async function getConfig() {
   const stored = await chrome.storage.local.get(DEFAULTS);
   return {
-    port: Number(stored.port) || 8998,
-    token: String(stored.token || "")
+    port: Number(stored.port),
+    token: String(stored.token || ""),
+    verified: stored.pairingVerifiedPort === Number(stored.port)
   };
 }
 
@@ -37,10 +38,17 @@ async function handleContextDownload(info) {
     showBadge("!", "#dc2626", 5000);
     return;
   }
-  const { port, token } = await getConfig();
-  if (!token) {
+  let pathname = "";
+  try { pathname = new URL(url).pathname; } catch { return; }
+  if (/\.(m3u8|mpd|m4s|ts)$/i.test(pathname)) {
     showBadge("!", "#dc2626", 5000);
-    chrome.action.setTitle({ title: "AeroGet：请先打开扩展选项填写 Token" });
+    chrome.action.setTitle({title:"AeroGet：串流入口或片段不是完整文件。HLS 请复制入口到桌面端的「手动视频」；不会加入普通下载。"});
+    return;
+  }
+  const { port, token, verified } = await getConfig();
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || !token || !verified) {
+    showBadge("!", "#dc2626", 5000);
+    chrome.action.setTitle({ title: "AeroGet：请在扩展设置填实际端口和 Token，再验证并保存配对" });
     return;
   }
   const source = info.linkUrl ? "link" : (info.mediaType || "media");
@@ -83,4 +91,13 @@ async function handleContextDownload(info) {
 }
 chrome.contextMenus.onClicked.addListener(handleContextDownload);
 
-importScripts("rules.js","handoff.js");
+// Contents do not need access to pairing credentials or ordinary-download rules.
+chrome.storage.local.setAccessLevel({accessLevel:"TRUSTED_CONTEXTS"}).catch(()=>{});
+chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
+  if (msg?.type!=="aeroget-player-setting" || sender.id!==chrome.runtime.id ||
+      !Number.isInteger(sender.frameId) || !/^https?:\/\//i.test(sender.url||"")) return;
+  chrome.storage.local.get({playerFloatEnabled:true}).then(
+    cfg=>reply({enabled:cfg.playerFloatEnabled!==false}),()=>reply({enabled:false}));
+  return true;
+});
+importScripts("public-source.js","rules.js","handoff.js","video-worker.js");

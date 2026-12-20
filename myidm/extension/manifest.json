@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "AeroGet 下载助手（Edge）",
-  "version": "1.0.1",
-  "description": "右键下载、提取当前页面链接，可按类型、大小与网站选择自动接管。",
+  "name": "AeroGet 视频与下载助手",
+  "version": "1.1.0",
+  "description": "识别公开 MP4、HLS 与静态 DASH 视频，在 AeroGet 中选择画质。",
   "permissions": [
     "contextMenus",
     "storage",
@@ -36,5 +36,32 @@
   "options_ui": {
     "page": "options.html",
     "open_in_tab": true
-  }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "all_frames": true,
+      "run_at": "document_idle",
+      "world": "MAIN",
+      "js": [
+        "player-hls-adapter.js"
+      ]
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "all_frames": true,
+      "run_at": "document_start",
+      "js": [
+        "public-source.js",
+        "scan.js",
+        "player-float.js"
+      ]
+    }
+  ]
 }

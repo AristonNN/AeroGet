@@ -2,21 +2,43 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <title>AeroGet</title>
+  <title>AeroGet 视频来源</title>
   <style>
-    body { width: 330px; background: #1b1e24; color: #d7dae0; font-family: "Microsoft YaHei UI", sans-serif; margin: 0; padding: 14px; }
-    h1 { font-size: 15px; color: #fff; margin: 0 0 8px; }
-    #state { white-space: pre-wrap; color: #9aa3b2; font-size: 12px; line-height: 1.6; margin-bottom: 10px; }
-    button { background: #2a2f39; color: #d7dae0; border: 1px solid #333a46; border-radius: 6px; padding: 6px 10px; cursor: pointer; margin-right: 6px; }
-    button.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; }
+    :root { color-scheme:dark; font:13px/1.6 "Microsoft YaHei UI",sans-serif; color:#f1f7fe; background:#101925 }
+    body { width:370px; margin:0; padding:17px }
+    header,footer { display:flex; align-items:center; gap:8px }
+    h1 { flex:1; margin:0; font:600 17px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif }
+    header img { width:26px; height:26px }
+    button { border:1px solid #3c5067; color:#e6effd; background:#1d2b3d; border-radius:7px; padding:6px 10px; cursor:pointer; font:inherit }
+    button:hover { filter:brightness(1.23) }
+    button:focus-visible { outline:2px solid #85d1ff; outline-offset:2px }
+    button[disabled] { cursor:default; opacity:.6 }
+    #media-state,#state { color:#b2c4d9; font-size:12px; margin:10px 0; overflow-wrap:anywhere }
+    #sources { max-height:307px; overflow:auto; padding:0; list-style:none; scrollbar-width:thin }
+    #sources li { padding:12px; background:#192739; border:1px solid #2e415a; border-radius:11px; margin-bottom:8px; overflow-wrap:anywhere }
+    #sources li>div { font-weight:600 }
+    #sources small { display:block; color:#aec2d9; font-size:12px; padding:3px 0 9px }
+    #sources button { padding:4px 10px; background:#77dfcf; border-color:#77dfcf; color:#0b3540; font-weight:600; margin-right:8px }
+    #sources span { color:#bbd9f6; font-size:12px }
+    #state { padding-top:11px; border-top:1px solid #2a3a52; white-space:pre-wrap }
+    footer button:first-child { margin-right:auto }
   </style>
 </head>
 <body>
-  <h1>AeroGet 下载助手</h1>
-  <div id="state">读取设置…</div>
-  <button id="extract" class="primary">提取当前页链接</button>
-  <button id="test">测试连接</button>
-  <button id="options">设置</button>
+  <header><img src="icons/icon32.png" alt=""><h1>AeroGet · 视频来源</h1>
+    <button id="rescan">重新识别</button>
+  </header>
+  <div id="media-state" role="status">正在检查当前网页…</div>
+  <ul id="sources" aria-label="可选视频来源"></ul>
+  <div id="state" role="status">读取设置…</div>
+  <footer>
+    <button id="extract">提取当前页链接</button>
+    <button id="test">测试连接</button>
+    <button id="options">设置</button>
+  </footer>
+  <script src="public-source.js"></script>
+  <script src="picker.js"></script>
+  <script src="connection.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

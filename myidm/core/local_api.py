@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
-API_VERSION = "1.0.1"
+API_VERSION = "1.1.0"
 MAX_BODY = 16 * 1024
 VIDEO_CAPABILITY = "hls-download-v1"
 VIDEO_MP4_CAPABILITY = "clear-video-mp4-v1"
@@ -25,7 +25,7 @@ _VIDEO_REQUEST_ID = re.compile(r"[a-f0-9]{32}")
 
 def api_config_path() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home())
-    return Path(base) / "myidm-v101-player-float-preview" / "api.json"
+    return Path(base) / "myidm-v110-independent" / "api.json"
 
 
 def load_or_create_api_config() -> dict:
@@ -190,7 +190,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "version": API_VERSION,
                 "handoff_protocol": 2,
                 "port": self.api.port,
-                "capabilities": [VIDEO_CAPABILITY, VIDEO_MP4_CAPABILITY] if self.api.on_video is not None else [],
+                "capabilities": [VIDEO_CAPABILITY, VIDEO_MP4_CAPABILITY, "clear-dash-v1"] if self.api.on_video is not None else [],
             },
             origin,
         )
@@ -323,24 +323,17 @@ class LocalApiServer:
         request_id, url = payload.get("request_id"), payload.get("url")
         if not isinstance(request_id, str) or _VIDEO_REQUEST_ID.fullmatch(request_id) is None:
             return 400, {"ok": False, "error": "bad-request-id"}
-        if (not isinstance(url, str) or not 1 <= len(url) <= 4096 or not url.isascii()
-                or any(ord(ch) < 33 or ord(ch) == 127 for ch in url)
-                or any(ch in url for ch in ("?", "#", chr(92)))):
-            return 400, {"ok": False, "error": "unsupported-hls-url"}
-        try:
-            parsed = urlsplit(url)
-            if (parsed.scheme not in ("http", "https") or not parsed.hostname
-                    or "@" in parsed.netloc or parsed.port == 0 or parsed.netloc.endswith(":")
-                    or not parsed.path.lower().endswith((".m3u8", ".mp4"))):
-                return 400, {"ok": False, "error": "unsupported-hls-url"}
-        except ValueError:
-            return 400, {"ok": False, "error": "unsupported-hls-url"}
+        from .media_url import media_address
+        if not media_address(url):
+            return 400, {"ok":False,"error":"unsupported-media-url"}
+        import hashlib
+        identity=hashlib.sha256(url.encode()).hexdigest()
         if not self._video_lock.acquire(timeout=0.15):
             return 409, {"ok": False, "error": "video-busy"}
         try:
             prior = self._video_receipts.get(request_id)
             if prior is not None:
-                if prior != url:
+                if prior != identity:
                     return 409, {"ok": False, "error": "id-conflict"}
                 return 202, {"ok": True, "accepted": True, "duplicate": True, "request_id": request_id}
             if self.on_video is None:
@@ -354,7 +347,7 @@ class LocalApiServer:
                 error = result.get("error")
                 return (status if status in (409, 500, 503, 504) else 500,
                         {"ok": False, "error": error if error in errors else "video-queue-failed"})
-            self._video_receipts[request_id] = url
+            self._video_receipts[request_id] = identity
             self._video_receipts.move_to_end(request_id)
             if len(self._video_receipts) > 64:
                 self._video_receipts.popitem(last=False)
