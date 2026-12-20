@@ -249,6 +249,7 @@ def parse_hls(data: bytes, base_url: str, *, allow_discontinuities=False) -> Man
     mode = ""
     ended = False
     starts = [0]
+    boundary = False
     durations: list[float] = []
 
     for line in lines[1:]:
@@ -270,6 +271,13 @@ def parse_hls(data: bytes, base_url: str, *, allow_discontinuities=False) -> Man
                 leaf = urlsplit(uri).path.rsplit("/", 1)[-1].lower()
                 if not leaf or ("." in leaf and not leaf.endswith(".ts")):
                     _fail("仅支持 MPEG-TS 分段，不支持此媒体格式。")
+                # A discontinuity belongs to the next segment. Leading, repeated
+                # and trailing markers never create empty FFmpeg inputs.
+                if boundary and segments:
+                    if len(starts) >= 512:
+                        _fail("HLS 时间线组超过上限。")
+                    starts.append(len(segments))
+                boundary = False
                 segments.append(uri)
                 if len(segments) > MAX_SEGMENTS:
                     _fail("HLS 分段数超过这一版本的限制。")
@@ -278,18 +286,18 @@ def parse_hls(data: bytes, base_url: str, *, allow_discontinuities=False) -> Man
 
         tag, colon, raw = line.partition(":")
         value = raw if colon else None
+        if tag == "#EXT-X-DISCONTINUITY-SEQUENCE" and allow_discontinuities:
+            if mode == "master" or pending is not None or segments or boundary or tag in seen:
+                _fail("HLS 时间线序号重复或位置不合法。")
+            _digits(value, allow_zero=True)
+            seen.add(tag)
+            mode = "media"
+            continue
         if tag == "#EXT-X-DISCONTINUITY" and allow_discontinuities:
-            if (
-                value is not None
-                or pending is not None
-                or mode != "media"
-                or not segments
-                or starts[-1] == len(segments)
-            ):
-                _fail("HLS 时间线断点位置不合法。")
-            if len(starts) >= 512:
-                _fail("HLS 时间线组超过上限。")
-            starts.append(len(segments))
+            if value is not None or mode == "master":
+                _fail("HLS 时间线断点不可带参数或混入主清单。")
+            mode = "media"
+            boundary = True
             continue
         if tag in _REJECT:
             if tag != "#EXT-X-KEY" or _attributes(value) != {"METHOD": "NONE"}:
@@ -370,8 +378,6 @@ def parse_hls(data: bytes, base_url: str, *, allow_discontinuities=False) -> Man
         return Manifest(variants=tuple(choices), labels=tuple(choices.values()))
     if not ended or not segments:
         _fail("未给出完整的 HLS 点播结束标记，不接管直播或未完成清单。")
-    if starts[-1] == len(segments):
-        _fail("HLS 断点后没有可下载的片段。")
     if len(starts) > 1:
         ends = [*starts[1:], len(segments)]
         epochs = tuple((a, sum(durations[a:b])) for a, b in zip(starts, ends))

@@ -78,7 +78,7 @@ class ManualVideoUI(unittest.TestCase):
             runpy.run_module("myidm", run_name="__main__")
         self.assertEqual(exit_code.exception.code, 0)
         self.assertEqual(len(observed), 1)
-        self.assertIn("v1.1.1", observed[0][0])
+        self.assertIn("v1.1.2", observed[0][0])
         self.assertTrue(observed[0][1].resolve().is_relative_to(self.root))
         win = self.window()
         dlg = self.open_dialog(win)

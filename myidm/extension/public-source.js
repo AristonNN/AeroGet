@@ -1,3 +1,15 @@
+// A playing preview may be saved in Edge only. Never send it to local API,
+// the generic candidate list or the queue, and never alter the signed URL.
+function edgePreview(raw, page) {
+  try {
+    const p=new URL(page), u=new URL(raw);
+    if (p.origin!=="https://www.aigei.com" || u.origin!=="https://fd.aigei.com" ||
+        u.username || u.password || u.hash || raw.length>4096 || !/\.mp4$/i.test(u.pathname) ||
+        u.searchParams.size!==2 || !u.searchParams.get("token") ||
+        !/^\d{10}$/.test(u.searchParams.get("e")||"")) return false;
+    return true;
+  } catch {return false;}
+}
 // Only pass the site's original resource address, never cookies or custom headers.
 function ordinaryMedia(kind) {
   return /^(?:3gp|asf|avi|flv|m4v|mkv|mov|mpe|mpeg|mpg|ogv|qt|rm|rmvb|vob|wmv|webm|mp3|aac|aif|m4a|mpa|ogg|ra|wav|wma)$/i.test(kind || "");

@@ -109,14 +109,17 @@ class _CheckedRoute(routes.Route):
 
 @asynccontextmanager
 async def _response(
-    url: str, route: _CheckedRoute, *, limit: int, timeout: int, complete: bool, dash=False, require_mp4=False
+    url: str, route: _CheckedRoute, *, limit: int, timeout: int, complete: bool, dash=False, require_mp4=False,
+    stage: str = "",
 ):
     conn = net.Conn(url, proxy=route)
     try:
         async with asyncio.timeout(timeout):
             status, headers = await conn.request()
             if status != 200:
-                raise net.HttpError(status, "媒体请求失败", headers)
+                error = net.HttpError(status, "媒体请求失败", headers)
+                error.media_stage = stage
+                raise error
             transfer = headers.get("transfer-encoding", "").strip().lower()
             coding = headers.get("content-encoding", "identity").strip().lower()
             length = headers.get("content-length")
@@ -157,11 +160,12 @@ async def _response(
 
 async def _playlist(url: str, route: _CheckedRoute, *, allow_discontinuities=False, choose=None) -> Manifest:
     visited: set[str] = set()
-    for _ in range(MAX_MANIFEST_REQUESTS):
+    for depth in range(MAX_MANIFEST_REQUESTS):
         if url in visited:
             raise HLSDownloadError("HLS 清单循环引用")
         async with _response(
-            url, route, limit=MAX_MANIFEST_BYTES, timeout=MANIFEST_TIMEOUT, complete=False
+            url, route, limit=MAX_MANIFEST_BYTES, timeout=MANIFEST_TIMEOUT, complete=False,
+            stage="入口清单" if not depth else "所选画质的子清单",
         ) as (final, stream):
             if final in visited:
                 raise HLSDownloadError("HLS 清单循环引用")
@@ -238,12 +242,13 @@ def _publish(temp: Path, dest: Path) -> Path:
     raise HLSDownloadError("无法生成不冲突的下载文件名")
 
 
-async def _stream_segment(address, route, file, written):
+async def _stream_segment(address, route, file, written, index):
     frame = _TSFraming()
     limit = min(MAX_SEGMENT_BYTES, MAX_TOTAL_BYTES - written)
     if limit <= 0:
         raise HLSDownloadError("HLS 下载超过总大小限制")
-    async with _response(address, route, limit=limit, timeout=SEGMENT_TIMEOUT, complete=True) as (_, stream):
+    async with _response(address, route, limit=limit, timeout=SEGMENT_TIMEOUT, complete=True,
+                         stage=f"第 {index} 个视频分片") as (_, stream):
         async for data in stream:
             frame.add(data)
             if file.write(data) != len(data):
@@ -269,7 +274,7 @@ async def _remux_download(plan, route, dest, local_remux, on_progress):
             epochs.append((filename, dur))
             with root.joinpath(filename).open("xb") as fd:
                 for n in range(a, starts[i + 1]):
-                    written = await _stream_segment(plan.segments[n], route, fd, written)
+                    written = await _stream_segment(plan.segments[n], route, fd, written, n + 1)
                     if on_progress is not None:
                         on_progress(n + 1, total, written)
                     await asyncio.sleep(0)
@@ -330,7 +335,7 @@ async def download_hls(
                 if on_progress is not None:
                     on_progress(0, total, 0)
                 for index, address in enumerate(segments, start=1):
-                    written = await _stream_segment(address, route, file, written)
+                    written = await _stream_segment(address, route, file, written, index)
                     if on_progress is not None:
                         on_progress(index, total, written)
                     # Last progress callback can cooperatively request cancellation.

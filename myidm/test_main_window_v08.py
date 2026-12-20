@@ -46,7 +46,7 @@ class MainWindowV08(unittest.TestCase):
         self.assertEqual(len(observed), 1)
         self.assertTrue(observed[0][0].resolve().is_relative_to(self.root))
         self.assertIs(observed[0][1], SpeedChart)
-        self.assertIn("v1.1.1", observed[0][2])
+        self.assertIn("v1.1.2", observed[0][2])
 
     def test_sort_and_filter_do_not_mutate_queue_or_target_wrong_file(self):
         w = ui.MainWindow()

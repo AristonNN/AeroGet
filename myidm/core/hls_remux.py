@@ -128,7 +128,8 @@ class Frames:
         return max(self.last + self.delta, self.audio.end) - min(self.first, self.audio.first)
 
 
-async def _probe(exe, root, filename, video_breaks=frozenset(), audio_breaks=frozenset(), *, input_format="mpegts", allow_terminal_silence=False):
+async def _probe(exe, root, filename, video_breaks=None, audio_breaks=frozenset(), *, input_format="mpegts", allow_terminal_silence=False):
+    video_breaks = video_breaks or {}
     streams, config, aconf = [], None, None
     n, t0, prev, delta = 0, 0.0, None, None
     an, asamples, astart, aend = 0, 0, 0.0, None
@@ -190,7 +191,8 @@ async def _probe(exe, root, filename, video_breaks=frozenset(), audio_breaks=fro
             delta = pts - prev
             if not 0.008 <= delta <= 0.5:
                 raise RemuxError("视频帧率不受支持。")
-        elif (pts <= prev or abs((pts - prev) - delta) > (0.027 if n in video_breaks else 0.002)):
+        elif (pts <= prev or abs((pts - prev) - delta - video_breaks.get(n, 0.0))
+              > (0.027 if n in video_breaks else 0.002)):
             raise RemuxError("重封装视频存在时间轴跳变或不稳定帧率。")
         prev = pts
         n += 1
@@ -240,7 +242,8 @@ async def remux_local(remuxer: Remuxer, root: Path, epochs: tuple[tuple[str, flo
         raise RemuxError("重封装媒体总时长超出上限。")
     exe = await asyncio.to_thread(remuxer.checked_exe)
     first, frames, samples = None, 0, 0
-    durations, video_breaks, audio_breaks = [], set(), set()
+    durations, video_breaks, audio_breaks = [], {}, set()
+    previous_tail = 0.0
     for name, nominal in epochs:
         got = await _probe(exe, root, name)
         if first is None:
@@ -248,7 +251,10 @@ async def remux_local(remuxer: Remuxer, root: Path, epochs: tuple[tuple[str, flo
         elif first.signature != got.signature or abs(got.delta - first.delta) > 0.002:
             raise RemuxError("时间线组的编码参数不同，不会合成或丢弃片段。")
         if frames:
-            video_breaks.add(frames)
+            # Concat advances by the longer track. Account for measured AAC
+            # padding and the next track's start offset only at this exact join.
+            video_breaks[frames] = previous_tail + max(0.0, got.first - got.audio.first) if got.audio else 0.0
+        previous_tail = max(0.0, got.audio.end - got.last - got.delta) if got.audio else 0.0
         if samples:
             audio_breaks.add(samples)
         frames += got.count
@@ -273,7 +279,7 @@ async def remux_local(remuxer: Remuxer, root: Path, epochs: tuple[tuple[str, flo
         "-map", "0", "-c", "copy", "-fs", str(MAX_BYTES), "-f", "mpegts",
         "-mpegts_flags", "+resend_headers", "-n", name,
     ), check)
-    verified = await _probe(exe, root, name, frozenset(video_breaks), frozenset(audio_breaks))
+    verified = await _probe(exe, root, name, video_breaks, frozenset(audio_breaks))
     if (first is None or not target.exists() or not 0 < target.stat().st_size < MAX_BYTES
             or verified.signature != first.signature or verified.count != frames
             or abs(verified.delta - first.delta) > 0.002
@@ -283,13 +289,13 @@ async def remux_local(remuxer: Remuxer, root: Path, epochs: tuple[tuple[str, flo
     if to_mp4:
         output = root / "result.mp4"
         await verified_mp4(remuxer, target, output, before=verified,
-                           video_breaks=frozenset(video_breaks), audio_breaks=frozenset(audio_breaks))
+                           video_breaks=video_breaks, audio_breaks=frozenset(audio_breaks))
         return output
     return target
 
 
 async def verified_mp4(remuxer: Remuxer, source: Path, target: Path, *, before=None,
-                       video_breaks=frozenset(), audio_breaks=frozenset()) -> None:
+                       video_breaks=None, audio_breaks=frozenset()) -> None:
     """Convert only a locally staged clear TS with H.264 and optional AAC."""
     if source.parent != target.parent or target.exists():
         raise RemuxError("MP4 输出仅允许写入独立暂存文件。")

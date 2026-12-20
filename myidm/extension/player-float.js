@@ -5,6 +5,11 @@ const players=new Map();
 let enabled=false, tick=0, revision=0;
 const track=new ResizeObserver(schedule);
 const labels={mp4:"MP4",m3u8:"HLS",mpd:"DASH"};
+function preview(v) {
+  return window===top && v.readyState>=2 && v.videoWidth>0 && !v.error &&
+    !aeroMedia.protected(v) && !v.controlsList?.contains("nodownload") &&
+    edgePreview(v.currentSrc,location.href);
+}
 const uid=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,"0")).join("");
 function bridge(video) {
   const ticket=uid();
@@ -22,6 +27,7 @@ function bridge(video) {
 function match(v, allowNearby) {
   if (aeroMedia.protected(v) || v.error) return [];
   const chosen=v.currentSrc || v.getAttribute("src");
+  if (preview(v)) return [{kind:"preview",url:v.currentSrc}];
   const exact=aeroMedia.candidate(chosen);
   if (exact) return [exact];
   if (!chosen?.startsWith("blob:") && !v.srcObject) return [];
@@ -54,12 +60,14 @@ function create(v) {
     state.busy=action.disabled=true;menu.hidden=true;status.textContent="正在提交…";
     let result;
     try {
-      result=await chrome.runtime.sendMessage({type:"aeroget-hls-submit",url:item.url,kind:item.kind,request_id});
+      result=await chrome.runtime.sendMessage(item.kind==="preview" ?
+        {type:"aeroget-edge-preview",url:item.url} :
+        {type:"aeroget-hls-submit",url:item.url,kind:item.kind,request_id});
     } catch {result={text:"请检查桌面端连接。"};}
     if (signature!==state.signature || !mount.isConnected) return;
     state.busy=action.disabled=false;
     status.textContent=result?.accepted?"已发送到 AeroGet":result?.text || "提交未确认，请重试。";
-    if (result?.accepted) {
+    if (result?.accepted || result?.native) {
       action.disabled=state.busy=true;
       setTimeout(()=>{
         if (signature!==state.signature || !mount.isConnected) return;
@@ -98,7 +106,7 @@ function render() {
   const vw=document.documentElement.clientWidth,vh=document.documentElement.clientHeight;
   const parent=document.fullscreenElement || document.documentElement;
   for (const [v,s] of players) {
-    if(!enabled || !v.isConnected || v.ended) {detach(v,s);continue;}
+    if(!enabled || !v.isConnected || (v.ended && !preview(v))) {detach(v,s);continue;}
     const r=v.getBoundingClientRect();
     if (r.width<128 || r.height<72 || r.bottom<38 || r.right<120 || r.left>vw-120 || r.top>vh-38 ||
         parent===v || !parent.contains(v) || v.checkVisibility?.({visibilityProperty:true,opacityProperty:true})===false) {
@@ -113,9 +121,17 @@ function render() {
       const arrow=document.createElement("b");arrow.textContent="↓";
       s.action.replaceChildren(arrow,direct?"下载视频":"选择来源 "+entries.length+" ▾");
       s.action.title=direct?(ordinaryMedia(entries[0].kind)?"原格式下载 · "+entries[0].kind.toUpperCase():labels[entries[0].kind]+" · 保存为 MP4"):"查看本页近期媒体";
+      if (entries[0]?.kind==="preview") {
+        s.action.replaceChildren(arrow,"Edge 保存预览");
+        s.action.title="使用 Edge 的网络设置另存当前 MP4 预览。原素材请从网站下载。";
+      }
     }
     if (!entries.length) {s.mount.hidden=true;continue;}
-    if (s.mount.parentNode!==parent) parent.append(s.mount);
+    // Hover previews stop and remove their video on mouseleave. Keep the
+    // button inside that card so moving to it cannot end playback.
+    const inCard=entries[0]?.kind==="preview" && v.parentElement && !document.fullscreenElement;
+    const container=inCard?v.parentElement:parent;
+    if (s.mount.parentNode!==container) container.append(s.mount);
     s.mount.hidden=false;
     const bounds=parent===document.documentElement?{top:0,right:vw}:parent.getBoundingClientRect();
     s.mount.style.right=Math.max(6,bounds.right-r.right+8)+"px";
@@ -126,7 +142,7 @@ function render() {
 }
 function schedule(){ if(enabled && !tick) tick=requestAnimationFrame(render); }
 function activate(v) {
-  if (!enabled || !(v instanceof HTMLVideoElement) || v.ended || v.paused) return;
+  if (!enabled || !(v instanceof HTMLVideoElement) || ((v.ended || v.paused) && !preview(v))) return;
   if (!players.has(v)) create(v);
   schedule();
 }
@@ -135,11 +151,11 @@ function update(on) {
   if (!enabled) {for(const [v,s] of players)detach(v,s);return;}
   document.querySelectorAll("video").forEach(activate);
 }
-for(const name of ["play","playing","loadedmetadata","ended","pause","emptied","encrypted","error"]) {
+for(const name of ["play","playing","loadedmetadata","loadeddata","ended","pause","emptied","encrypted","error"]) {
   document.addEventListener(name,e=>{
     const v=e.target;
     if (!e.isTrusted || !(v instanceof HTMLVideoElement)) return;
-    if (["emptied","ended","error"].includes(name)) {
+    if (["emptied","error"].includes(name) || (name==="ended" && !preview(v))) {
       if (players.has(v)) detach(v,players.get(v));
     } else activate(v);
     schedule();
@@ -149,7 +165,7 @@ document.addEventListener("aeroget:media-change",schedule);
 for (const name of ["resize","scroll","fullscreenchange","pageshow"]) window.addEventListener(name,schedule,true);
 new MutationObserver(records=>{
   if (enabled && players.size && records.some(r=>r.type==="childList" || players.has(r.target))) schedule();
-}).observe(document,{childList:true,subtree:true,attributes:true,attributeFilter:["src","data-hls-src","data-dash-src","hidden","class"]});
+}).observe(document,{childList:true,subtree:true,attributes:true,attributeFilter:["src","data-hls-src","data-dash-src","hidden","class","controlslist"]});
 chrome.runtime.onMessage.addListener((msg,sender)=>{
   if(sender.id===chrome.runtime.id && msg.type==="aeroget-player-setting-update") {revision++;update(msg.enabled===true);}
 });

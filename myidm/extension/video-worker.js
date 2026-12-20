@@ -4,7 +4,7 @@ const CAP = "media-response-v2";
 async function connection(){
   const cfg = await getConfig();
   if (!cfg.verified || !Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535 || !cfg.token)
-    return {text:"请先使用1.1.1 桌面端的端口与 Token 配对；没有提交下载。"};
+    return {text:"请先使用1.1.2 桌面端的端口与 Token 配对；没有提交下载。"};
   try {
     const endpoint = "http://127.0.0.1:" + cfg.port;
     const hdr = {"X-AeroGet-Token":cfg.token};
@@ -14,7 +14,7 @@ async function connection(){
     if (!ping.ok || data?.ok !== true || data.name !== "AeroGet" || Number(data.port) !== cfg.port)
       return {text:"该端口没有返回有效的 AeroGet 服务；没有提交下载。"};
     if (!Array.isArray(data.capabilities) || !data.capabilities.includes(CAP))
-      return {text:"请配对 AeroGet 1.1.1 视频版。"};
+      return {text:"请配对 AeroGet 1.1.2 视频版。"};
     return {ready:true,endpoint,hdr};
   } catch { return {text:"未连接到 AeroGet；没有提交下载。"}; }
 }

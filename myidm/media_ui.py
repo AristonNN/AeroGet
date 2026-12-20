@@ -51,9 +51,12 @@ def safe_error(exc: Exception) -> str:
     if isinstance(exc, TimeoutError):
         return "请求或处理超时。本次未保存文件。"
     if isinstance(exc, HttpError):
+        stage = getattr(exc, "media_stage", "") or "媒体文件"
+        if exc.status == 403:
+            return (f"服务器拒绝访问{stage}（HTTP 403）。请刷新网页并重新播放，再选择最新来源。"
+                    "如仍被拒绝，请使用网站提供的下载入口。本次未保存文件。")
         reason = {
             401: "网站要求登录或认证",
-            403: "网站拒绝访问或链接已失效",
             404: "找不到媒体资源",
             410: "链接已失效",
             429: "网站限制了请求频率",

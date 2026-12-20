@@ -191,11 +191,30 @@ async def integration(root, web, source, exe, remuxer, origin):
     try:
         await download_hls(source + "/denied", root / "denied.mp4", local_remux=remuxer)
     except HttpError as exc:
-        assert "403" in safe_error(exc)
+        assert "403" in safe_error(exc) and "入口清单" in safe_error(exc)
     else:
         raise AssertionError("403 must fail")
     assert not (root / "denied.mp4").exists()
     print("PASS actual server 403 respected", flush=True)
+    for stage, playlist in [
+        ("所选画质的子清单", "#EXT-X-STREAM-INF:BANDWIDTH=80000\ndenied"),
+        ("第 2 个视频分片", "#EXTINF:3,\nclip90.ts\n#EXTINF:3,\ndenied\n#EXT-X-ENDLIST"),
+    ]:
+        (web / "reject.m3u8").write_text("#EXTM3U\n" + playlist + "\n", "ascii")
+        try:
+            await download_hls(source + "/reject.m3u8", root / "reject.mp4", local_remux=remuxer)
+        except HttpError as exc:
+            assert stage in safe_error(exc) and "403" in safe_error(exc) and source not in safe_error(exc)
+        else:
+            raise AssertionError("403 must fail")
+        assert not (root / "reject.mp4").exists() and not list(root.glob(".aeroget-*"))
+    print("PASS HTTP 403 stage, no URL leakage, no partial file", flush=True)
+    mark = "#EXT-X-DISCONTINUITY\n"
+    chunk = "#EXTINF:3,\nclip90.ts\n"
+    (web / "breaks.m3u8").write_text("#EXTM3U\n" + mark + chunk + mark * 2 + chunk + mark + "#EXT-X-ENDLIST\n", "ascii")
+    path = await download_hls(source + "/breaks.m3u8", root / "breaks.mp4", local_remux=remuxer)
+    inspect(exe, path, 90)
+    print("PASS discontinuities with two H.264/AAC epochs", flush=True)
     before = len(origin.hits)
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(Files, directory=str(web))) as proxyserver:
         proxyserver.hits = []
@@ -400,6 +419,36 @@ def edge(root, web, source, exe, digest):
                 mounts.first.click()
                 assert await_result("extra.m4v").read_bytes()==(web/"extra.m4v").read_bytes()
                 print("PASS ordinary media keeps original bytes and extension",flush=True)
+                # Synthetic browser fixtures only. Intercept the save dialog so that
+                # this test never creates files via the user's default Downloads.
+                fake="https://fd.aigei.com/demo.mp4?e=1900000000&token=fixture"
+                def mock_card(route):
+                    if route.request.url==fake:
+                        route.fulfill(status=200,content_type="video/mp4",body=(web/"movie90.mp4").read_bytes())
+                    elif route.request.url=="https://www.aigei.com/card":
+                        route.fulfill(content_type="text/html",body=(
+                            '<div style="position:relative;width:350px" onmouseleave="this.remove()">'
+                            f'<video src="{fake}" width="350" autoplay muted loop></video></div>'))
+                    else:
+                        route.abort()
+                page.route("https://**/*",mock_card)
+                agent.evaluate("""() => {globalThis.savedPreview=null;
+                  globalThis.downloadOriginal=chrome.downloads.download;
+                  chrome.downloads.download=async opt=>{globalThis.savedPreview=opt; return 23;};}""")
+                page.mouse.move(25,25)
+                page.goto("https://www.aigei.com/card")
+                mounts.first.wait_for()
+                mounts.first.hover()
+                mounts.first.click()
+                page.wait_for_timeout(450)
+                saved=agent.evaluate("globalThis.savedPreview")
+                assert saved and saved["url"]==fake and saved["saveAs"] and saved["filename"]=="Aigei-preview.mp4"
+                assert not (dest/"demo.mp4").exists()
+                agent.evaluate("() => {chrome.downloads.download=globalThis.downloadOriginal;}")
+                page.locator("video").evaluate("v=>v.controlsList.add('nodownload')")
+                page.evaluate("window.dispatchEvent(new Event('resize'))")
+                mounts.first.wait_for(state="hidden")
+                print("PASS hover preview -> Edge Save As call only, nodownload respected",flush=True)
                 opts.bring_to_front()
                 opts.uncheck("#playerFloatEnabled")
                 page.bring_to_front()

@@ -1,4 +1,4 @@
-"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v1.1.1）。"""
+"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v1.1.2）。"""
 
 from __future__ import annotations
 
@@ -173,7 +173,7 @@ class Runner(QThread):
 class MainWindow(RecoveryControls, QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AeroGet · 视频下载 v1.1.1")
+        self.setWindowTitle("AeroGet · 视频下载 v1.1.2")
         self.setWindowIcon(QIcon(str(_ICON_PATH)))
         self._screen_hooked = False
         self._fit_available_screen(self.screen(), initial=True)
@@ -373,7 +373,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         left.addSpacing(10)
         foot = QHBoxLayout()
         foot.setContentsMargins(11, 0, 10, 0)
-        foot.addWidget(self._label("v1.1.1", "version"))
+        foot.addWidget(self._label("v1.1.2", "version"))
         foot.addStretch()
         self.btn_theme = self._btn("", "sun", self.toggle_theme, tip="切换主题")
         foot.addWidget(self.btn_theme)
@@ -1580,7 +1580,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 "1. 在 Edge 打开 edge://extensions，开启“开发人员模式”\n"
                 f"2. 点“加载已解压的扩展”，选择 {Path(__file__).resolve().parent / 'extension'} 文件夹\n"
                 "3. 打开扩展选项，填入上面的端口和 Token，点“验证并保存配对”\n"
-                "4. 右键选择「用 AeroGet 下载」，或点击扩展提取当前页链接。\n5. 自动接管请使用随包 1.1.1 扩展。FlClash 请开启系统代理后选择「跟随系统代理」。"
+                "4. 右键选择「用 AeroGet 下载」，或点击扩展提取当前页链接。\n5. 自动接管请使用随包 1.1.2 扩展。FlClash 请开启系统代理后选择「跟随系统代理」。"
             )
         )
         layout.addStretch(1)
@@ -1955,7 +1955,7 @@ def main() -> int:
         try:
             import ctypes
 
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AeroGet.Independent.V111")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AeroGet.Independent.V112")
         except Exception:  # noqa: BLE001
             pass
     app = QApplication.instance() or QApplication([])

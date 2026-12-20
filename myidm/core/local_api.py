@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
-API_VERSION = "1.1.1"
+API_VERSION = "1.1.2"
 MAX_BODY = 16 * 1024
 VIDEO_CAPABILITY = "hls-download-v1"
 VIDEO_MP4_CAPABILITY = "clear-video-mp4-v1"
@@ -25,7 +25,7 @@ _VIDEO_REQUEST_ID = re.compile(r"[a-f0-9]{32}")
 
 def api_config_path() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home())
-    return Path(base) / "myidm-v111-independent" / "api.json"
+    return Path(base) / "myidm-v112-independent" / "api.json"
 
 
 def load_or_create_api_config() -> dict:

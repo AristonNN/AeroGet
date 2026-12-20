@@ -12,6 +12,37 @@ def vod(*lines):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_empty_boundaries_do_not_create_empty_groups(self):
+        marker = "#EXT-X-DISCONTINUITY"
+        body = vod("#EXT-X-DISCONTINUITY-SEQUENCE:7", marker, "#EXTINF:3,", "a.ts",
+                   marker, marker, "#EXTINF:1.5,", marker, "b.ts", "#EXTINF:2,", "c.ts", marker)
+        got = parse_hls(body, BASE, allow_discontinuities=True)
+        self.assertEqual(got.epochs, ((0, 3.0), (1, 3.5)))
+        self.assertEqual([s.rsplit("/", 1)[1] for s in got.segments], ["a.ts", "b.ts", "c.ts"])
+        self.assertFalse(parse_hls(vod(marker, "#EXTINF:2,", "a.ts", marker), BASE,
+                                  allow_discontinuities=True).epochs)
+
+    def test_large_playlist_counts_only_nonempty_groups(self):
+        marker = "#EXT-X-DISCONTINUITY"
+        lines = [marker] * 55
+        for group in range(487):
+            for i in range(10 if group < 329 else 9):
+                lines.extend(("#EXTINF:2,", f"{group}-{i}.ts"))
+            lines.append(marker)
+        got = parse_hls(vod(*lines), BASE, allow_discontinuities=True)
+        self.assertEqual((len(got.segments), len(got.epochs)), (4712, 487))
+        self.assertEqual(sum(d for _,d in got.epochs), 9424)
+
+    def test_boundary_cannot_hide_invalid_or_protected_entries(self):
+        marker = "#EXT-X-DISCONTINUITY"
+        seq = marker + "-SEQUENCE:0"
+        for prefix in [(marker,seq),(seq,seq),(marker + ":1",),("#EXTINF:1,",marker,),
+                       ("#EXT-X-STREAM-INF:BANDWIDTH=5",marker,"a.m3u8"),
+                       (marker,'#EXT-X-KEY:METHOD=AES-128,URI="k"'),
+                       (marker,"#EXTINF:1,","a.ts") * 512 + (marker,)]:
+            with self.assertRaises(ManifestError):
+                parse_hls(vod(*prefix, "#EXTINF:2,", "b.ts"), BASE, allow_discontinuities=True)
+
     def test_relative_paths_real_vod_and_duplicate_segments_preserve_order(self):
         got = parse_hls(vod("#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:8",
                             "#EXT-X-MEDIA-SEQUENCE:37", "#EXT-X-PLAYLIST-TYPE:VOD",

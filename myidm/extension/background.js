@@ -34,6 +34,11 @@ chrome.runtime.onStartup.addListener(createMenu);
 async function handleContextDownload(info) {
   if (info.menuItemId !== MENU_ID) return;
   const url = info.linkUrl || info.srcUrl || "";
+  if (edgePreview(url,info.pageUrl)) {
+    showBadge("!", "#dc2626", 3500);
+    chrome.action.setTitle({title:"AeroGet：请用播放器右上角的「Edge 保存预览」，临时地址不加入桌面队列。"});
+    return;
+  }
   if (!/^https?:\/\//i.test(url)) {
     showBadge("!", "#dc2626", 5000);
     return;
@@ -101,3 +106,16 @@ chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
   return true;
 });
 importScripts("public-source.js","media-responses.js","rules.js","handoff.js","video-worker.js");
+
+chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
+  if (msg?.type!=="aeroget-edge-preview" || sender.id!==chrome.runtime.id ||
+      !sender.tab?.active || sender.tab.incognito || sender.frameId!==0 ||
+      !edgePreview(msg.url,sender.url)) return;
+  chrome.storage.local.get({playerFloatEnabled:true}).then(async cfg=>{
+    if (!cfg.playerFloatEnabled) return reply({text:"已关闭视频按钮。"});
+    const id=await chrome.downloads.download({url:msg.url,saveAs:true,filename:"Aigei-preview.mp4",
+                                              conflictAction:"uniquify"});
+    reply({native:Number.isInteger(id),text:"请在 Edge 下载列表查看结果。"});
+  }).catch(()=>reply({text:"Edge 未开始保存，可能已取消或链接已过期。"}));
+  return true;
+});
