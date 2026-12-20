@@ -495,7 +495,7 @@ async def check_clear_mp4(remuxer: Remuxer, path: Path, *, expected_seconds=None
             if "[Parsed_ashowinfo" in text and (entry := _AUDIO.search(text)):
                 _, pts, _, channels, _, rate, nframe = entry.groups()
                 key = int(rate), int(channels)
-                if (not 0 <= float(pts) <= MAX_SECONDS or not 1 <= key[1] <= 2
+                if (not 0 <= float(pts) <= MAX_SECONDS or key[1] not in (1,2,6) or (key[1]==6 and entry[5] not in ('5.1','5.1(side)'))
                         or key[0] not in (44100,48000) or not 1 <= int(nframe) <= 2048
                         or rate_channels not in (None, key)):
                     raise RemuxError("MP4 音轨参数不受支持。")

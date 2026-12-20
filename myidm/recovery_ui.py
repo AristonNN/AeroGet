@@ -187,6 +187,9 @@ class RecoveryControls:
             it.retry_at = time.time() + delay
             it.attempt += 1
         message = str(exc) or type(exc).__name__
+        if getattr(it,"media",""):
+            from .media_ui import safe_error
+            message = safe_error(exc)
         if it.proxy:
             message = message.replace(it.proxy, "已配置的代理")
             if status == "等待代理" and not isinstance(exc, routes.Unavailable):

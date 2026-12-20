@@ -286,6 +286,8 @@ class CellDelegate(QStyledItemDelegate):
                 "恢复中": "accent",
                 "重试中": "accent",
                 "校验中": "green",
+                "合并校验": "green",
+                "解析中": "accent",
                 "校验失败": "red",
                 "需要处理": "orange",
                 "断点异常": "red",

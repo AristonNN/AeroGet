@@ -4,7 +4,7 @@
 const players=new Map();
 let enabled=false, tick=0, revision=0;
 const track=new ResizeObserver(schedule);
-const labels={mp4:"MP4",m3u8:"HLS",mpd:"DASH"};
+const labels={bili:"B 站公开画质",mp4:"MP4",m3u8:"HLS",mpd:"DASH"};
 function preview(v) {
   return window===top && v.readyState>=2 && v.videoWidth>0 && !v.error &&
     !aeroMedia.protected(v) && !v.controlsList?.contains("nodownload") &&
@@ -26,6 +26,10 @@ function bridge(video) {
 }
 function match(v, allowNearby) {
   if (aeroMedia.protected(v) || v.error) return [];
+  const page=window===top && biliPage(location.href);
+  if (page && !v.controlsList?.contains("nodownload") &&
+      (v.closest("#bilibili-player, .bpx-player-container, #playerWrap") || document.querySelectorAll("video").length===1))
+    return [{kind:"bili",url:page}];
   const chosen=v.currentSrc || v.getAttribute("src");
   if (preview(v)) return [{kind:"preview",url:v.currentSrc}];
   const exact=aeroMedia.candidate(chosen);
@@ -66,7 +70,7 @@ function create(v) {
     } catch {result={text:"请检查桌面端连接。"};}
     if (signature!==state.signature || !mount.isConnected) return;
     state.busy=action.disabled=false;
-    status.textContent=result?.accepted?"已发送到 AeroGet":result?.text || "提交未确认，请重试。";
+    status.textContent=result?.accepted?"已加入下载队列":result?.text || "提交未确认，请重试。";
     if (result?.accepted || result?.native) {
       action.disabled=state.busy=true;
       setTimeout(()=>{
@@ -121,6 +125,7 @@ function render() {
       const arrow=document.createElement("b");arrow.textContent="↓";
       s.action.replaceChildren(arrow,direct?"下载视频":"选择来源 "+entries.length+" ▾");
       s.action.title=direct?(ordinaryMedia(entries[0].kind)?"原格式下载 · "+entries[0].kind.toUpperCase():labels[entries[0].kind]+" · 保存为 MP4"):"查看本页近期媒体";
+      if (entries[0]?.kind==="bili") s.action.replaceChildren(arrow,"下载 B 站视频");
       if (entries[0]?.kind==="preview") {
         s.action.replaceChildren(arrow,"Edge 保存预览");
         s.action.title="使用 Edge 的网络设置另存当前 MP4 预览。原素材请从网站下载。";

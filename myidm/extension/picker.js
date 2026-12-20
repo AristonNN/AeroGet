@@ -9,7 +9,7 @@
     const u=new URL(url);
     const li=document.createElement("li"), info=document.createElement("div"), meta=document.createElement("small");
     const action=document.createElement("button"), result=document.createElement("span");
-    const type={mp4:"MP4",m3u8:"HLS",mpd:"DASH"}[item.kind] || item.kind.toUpperCase();
+    const type={bili:"哔哩哔哩",mp4:"MP4",m3u8:"HLS",mpd:"DASH"}[item.kind] || item.kind.toUpperCase();
     const height=item.height? " · "+item.height+"p":"";
     info.textContent=type+height+" · "+item.source+(frame?" · 嵌入页":"");
     meta.textContent=u.hostname+" / "+u.pathname.split("/").pop().slice(-52);
@@ -20,7 +20,7 @@
       action.disabled=true; result.textContent="正在提交…";
       try {
         const data=await chrome.runtime.sendMessage({type:"aeroget-hls-submit",kind:item.kind,url,request_id});
-        result.textContent=data?.original?"已提交到下载队列。":data?.accepted?"已接单，请在桌面端确认画质和结果。":data?.text||"未接单";
+        result.textContent=data?.original?"已提交到下载队列。":data?.accepted?"已接单，请在下载列表查看进度。":data?.text||"未接单";
         action.disabled=!!data?.accepted;
       } catch {result.textContent="请检查配对后重试。";action.disabled=false;}
     });

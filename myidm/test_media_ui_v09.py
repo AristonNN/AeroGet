@@ -1,4 +1,4 @@
-"""Manual-video tests through the real AeroGet main window and its normal entry."""
+"""Mixed download queue, media detection and shutdown tests."""
 from __future__ import annotations
 
 import asyncio
@@ -19,10 +19,11 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from . import ui
 from .core import local_api
-from .media_ui import manual_video_link
+from . import media_ui as media
+from .core import bilibili
 
 
-class ManualVideoUI(unittest.TestCase):
+class VideoQueueUI(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="aeroget-v09-manual-"))).resolve()
         self.enterContext(patch.dict(os.environ, APPDATA=str(self.root), LOCALAPPDATA=str(self.root),
@@ -56,14 +57,6 @@ class ManualVideoUI(unittest.TestCase):
         self.app.processEvents()
         return win
 
-    def open_dialog(self, win):
-        QTest.mouseClick(win.btn_video, Qt.MouseButton.LeftButton)
-        self.app.processEvents()
-        dlg = win.video_dialog
-        self.assertIsNotNone(dlg)
-        self.assertTrue(dlg.isVisible())
-        return dlg
-
     def test_real_entry_and_direct_routes_into_original_queue(self):
         observed = []
         main_class = ui.MainWindow
@@ -78,119 +71,128 @@ class ManualVideoUI(unittest.TestCase):
             runpy.run_module("myidm", run_name="__main__")
         self.assertEqual(exit_code.exception.code, 0)
         self.assertEqual(len(observed), 1)
-        self.assertIn("v1.1.2", observed[0][0])
+        self.assertIn("v1.2.0", observed[0][0])
         self.assertTrue(observed[0][1].resolve().is_relative_to(self.root))
         win = self.window()
-        dlg = self.open_dialog(win)
-        # Keep the real queue and item naming, but don't send any network traffic.
-        with patch.object(win, "_schedule") as schedule:
-            dlg.url_field.setText("HTTPS://example.test/abc.MP4?version=2")
-            QTest.mouseClick(dlg.start_button, Qt.MouseButton.LeftButton)
-            self.assertEqual(win.items[0].dest.name, "abc.MP4")
-            self.assertEqual(win.items[0].url, "https://example.test/abc.MP4?version=2")
-            self.assertEqual(win.items[0].status, "排队")
-            self.assertFalse(dlg.isVisible())
-            schedule.assert_called_once()
-        self.assertEqual(manual_video_link("http://example.test/a.webm")[1], ".webm")
-        with self.assertRaises(ValueError):
-            manual_video_link("https://example.test/article.html")
+        self.assertEqual(media.classify("https://example.test/样片.m3u8")[1],"m3u8")
+        self.assertFalse(hasattr(win,"btn_video") or hasattr(win,"video_dialog"))
+        with patch.object(win,"_schedule"):
+            for url in ("HTTPS://example.test/abc.MP4?version=2","https://example.test/a.m3u8?v=1",
+                        "https://example.test/a.mpd","BV1Fb4111732",
+                        "https://www.bilibili.com/video/BV1Fb4111732/?spm_id_from=source"):
+                win.e_url.setText(url)
+                win.btn_add.click()
+            self.assertEqual([it.media for it in win.items],["","m3u8","mpd","bili"])
+            self.assertEqual([it.dest.name for it in win.items],["abc.MP4","a.mp4","a (1).mp4","BV1Fb4111732.mp4"])
+            self.assertEqual(win.table.rowCount(),4)
+            self.assertNotIn("spm_id",win._queue_file().read_text("utf8"))
+            win.do_pause_all()
+        win.close()
+        restored=self.window()
+        self.assertEqual([it.media for it in restored.items],["","m3u8","mpd","bili"])
 
-    def test_one_click_large_count_and_failure_cleanup(self):
-        win = self.window()
-        dlg = self.open_dialog(win)
-        progress_release = threading.Event()
-        calls = []
-        main_thread = threading.get_ident()
+    def test_progress_failure_cleanup_and_retry(self):
+        win=self.window()
+        release=threading.Event()
+        async def fake(url,dest,*,on_progress,**kwargs):
+            on_progress(1,2,3_512_000_123)
+            while not release.is_set():
+                await asyncio.sleep(.01)
+            raise ValueError("格式错误 https://example.org/hide-me")
+        with patch.object(media.Remuxer,"from_environment",return_value=object()),patch.object(media,"download_hls",fake):
+            win.e_url.setText("https://media.example.test/a.m3u8")
+            win.btn_add.click()
+            self.until(lambda:win.items[0].fraction==.5)
+            self.assertEqual(win.items[0].done,3_512_000_123)
+            self.assertEqual(win.table.item(0,2).data(Qt.UserRole),.5)
+            release.set()
+            self.until(lambda:win.items[0].status=="失败")
+            self.assertNotIn("hide-me",win.items[0].error)
+            self.assertIsNone(win.items[0].atask)
+            self.assertFalse(win.items[0].dest.exists())
+            self.assertFalse(win.items[0].fraction)
 
-        async def sample(url, dest, *, proxy, on_progress):
-            calls.append((threading.get_ident(), dest, proxy))
-            on_progress(1, 2, 3_512_000_123)
-            while not progress_release.is_set():
-                await asyncio.sleep(.015)
-            raise ValueError("invalid stream https://example.test/private?token=hide-me")
-
-        dlg._downloader = sample
-        dlg.url_field.setText("https://example.test/test.m3u8")
-        self.assertFalse(hasattr(dlg,"consent"))
-        self.assertEqual(calls, [])
-        dlg.start_button.click()
-        self.until(lambda: "3,512,000,123" in dlg.status_line.text())
-        self.assertNotEqual(calls[0][0], main_thread)
-        self.assertEqual(calls[0][1], self.root/"test.ts")
-        self.assertIsNone(calls[0][2])
-        self.assertEqual(dlg.progress.value(), 500)
-        progress_release.set()
-        self.until(lambda: not dlg.running)
-        self.assertIn("HLS 下载失败", dlg.status_line.text())
-        self.assertNotIn("hide-me", dlg.status_line.text())
-        self.assertTrue(dlg.start_button.isEnabled())
+    def test_pause_releases_slot_resume_without_second_download(self):
+        win=self.window()
+        win.sp_tasks.setValue(1)
+        release=threading.Event()
+        calls=[]
+        async def fake(url,dest,*,on_progress,**kwargs):
+            calls.append(url)
+            on_progress(1,2,42)
+            if url.endswith("first.m3u8"):
+                while not release.is_set():
+                    await asyncio.sleep(.01)
+                await on_progress.checkpoint()
+            dest.write_bytes(b"ok")
+            return dest
+        with patch.object(media.Remuxer,"from_environment",return_value=object()),patch.object(media,"download_hls",fake):
+            urls=["https://example.test/first.m3u8","https://example.test/other.m3u8"]
+            self.assertEqual(win.enqueue_batch(urls),(2,0))
+            self.until(lambda:win.items[0].done==42)
+            self.assertEqual(win.items[1].status,"排队")
+            win.table.selectRow(0)
+            win.toggle_selected()
+            release.set()
+            self.until(lambda:win.items[1].status=="完成")
+            self.assertEqual(win.items[0].status,"已暂停")
+            win.toggle_selected()
+            self.until(lambda:win.items[0].status=="完成")
+            self.assertEqual(calls,urls)
 
     def test_closing_main_waits_for_runner_cleanup(self):
-        win = self.window()
-        dlg = self.open_dialog(win)
-        started, cleaned = threading.Event(), threading.Event()
-        part = self.root/"fixture.ts.test-part"
-
-        async def slow(url, dest, *, proxy, on_progress):
-            part.write_bytes(b"partial")
+        win=self.window()
+        started,cleaned=threading.Event(),threading.Event()
+        async def slow(*args,**kwargs):
             started.set()
-            try:
-                await asyncio.sleep(1000)
+            try: await asyncio.sleep(100)
             finally:
-                await asyncio.sleep(.13)  # model asynchronous closing/cleanup
-                part.unlink(missing_ok=True)
+                await asyncio.sleep(.08)
                 cleaned.set()
+        with patch.object(media.Remuxer,"from_environment",return_value=object()),patch.object(media,"download_hls",slow):
+            win.e_url.setText("https://example.test/slow.m3u8")
+            win.btn_add.click()
+            self.until(started.is_set)
+            win.close()
+            self.assertTrue(cleaned.is_set())
+            self.assertFalse(win.runner.isRunning())
 
-        dlg._downloader = slow
-        dlg.url_field.setText("http://127.0.0.1:9/fixture.m3u8")
-        dlg.start_button.click()
-        self.until(started.is_set)
-        win.close()
-        self.assertTrue(win.isVisible())
-        self.assertTrue(win.runner.isRunning())
-        self.until(lambda: not win.runner.isRunning())
-        self.assertTrue(cleaned.is_set())
-        self.assertFalse(part.exists())
-        self.assertFalse(win.isVisible())
-
-    def test_real_hls_download_loopback_through_manual_dialog(self):
-        data1 = (b"\x47\x01\x00\x10" + b"\x00"*184)*2
-        data2 = (b"\x47\x01\x01\x10" + b"\x02"*184)*2
-        manifest = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\none.ts\n#EXTINF:2.0,\ntwo.ts\n#EXT-X-ENDLIST\n"
-        responses = {"/manual.m3u8": (manifest, "application/vnd.apple.mpegurl"),
-                     "/one.ts": (data1, "video/mp2t"), "/two.ts": (data2, "video/mp2t")}
-        observations = []
-
+    def test_automatic_response_detection(self):
         class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
+            def log_message(self,*args): pass
             def do_GET(self):
-                observations.append(self.path)
-                body, media_type = responses.get(self.path, (b"", "text/plain"))
-                self.send_response(200 if body else 404)
-                self.send_header("Content-Type", media_type)
-                self.send_header("Content-Length", str(len(body)))
+                self.send_response(200)
+                self.send_header("Content-Type","application/vnd.apple.mpegurl")
+                self.send_header("Content-Length","7")
                 self.end_headers()
-                self.wfile.write(body)
-
-        origin = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+                self.wfile.write(b"#EXTM3U")
+        origin=ThreadingHTTPServer(("127.0.0.1",0),Handler)
         self.addCleanup(origin.server_close)
         self.addCleanup(origin.shutdown)
-        threading.Thread(target=origin.serve_forever, daemon=True).start()
-        win = self.window()
-        dlg = self.open_dialog(win)
-        dlg.url_field.setText(f"http://127.0.0.1:{origin.server_port}/manual.m3u8")
-        dlg.start_button.click()
-        self.assertEqual(observations, [])
-        dlg.start_button.click()
-        self.until(lambda: not dlg.running)
-        self.assertIn("已保存", dlg.status_line.text())
-        output = self.root/"manual.ts"
-        self.assertEqual(output.read_bytes(), data1+data2)
-        self.assertEqual(observations, ["/manual.m3u8", "/one.ts", "/two.ts"])
-        self.assertFalse(list(self.root.glob(".aeroget-hls-*")))
-        self.assertEqual(win.items, [])  # This is intentionally a one-shot dialogue.
+        threading.Thread(target=origin.serve_forever,daemon=True).start()
+        win=self.window()
+        async def fake(url,dest,**kwargs):
+            dest.write_bytes(b"ok")
+            return dest
+        with patch.object(media.Remuxer,"from_environment",return_value=object()),patch.object(media,"download_hls",fake):
+            win.e_url.setText(f"http://127.0.0.1:{origin.server_port}/video")
+            win.btn_add.click()
+            self.until(lambda:win.items[0].status=="完成")
+            self.assertEqual(win.table.rowCount(),1)
+            self.assertEqual(win.items[0].media,"m3u8")
+            self.assertEqual(win.items[0].dest.name,"video.mp4")
 
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_bili_parts_and_public_only(self):
+        import json
+        page=media.page_url("https://www.bilibili.com/video/BV1Fb4111732/?foo=123&p=2")
+        self.assertEqual(page,"https://www.bilibili.com/video/BV1Fb4111732/?p=2")
+        self.assertEqual(media.filename(page),"BV1Fb4111732-P2.mp4")
+        info={"videoData":{"bvid":"BV1Fb4111732","pages":[{"cid":1,"page":1},{"cid":2,"page":2,"duration":5}]}}
+        self.assertEqual(bilibili.page_info("window.__INITIAL_STATE__="+json.dumps(info),page),("BV1Fb4111732",2,5))
+        self.assertFalse(media.page_url("https://bilibili.com.other.test/video/BV1Fb4111732/"))
+        for url in ("https://127.0.0.1/music","https://bilivideo.com.other.test/1.m4s","http://v.bilivideo.com/v"):
+            with self.assertRaises(bilibili.DashError):
+                bilibili.cdn(url)
+        for d in ({"code":-403},{"code":0,"data":{"is_preview":1}},{"code":0,"data":{"is_drm":1}}):
+            with self.assertRaises(bilibili.DashError):
+                bilibili.tracks(d,5)

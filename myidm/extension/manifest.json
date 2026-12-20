@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "AeroGet 视频与下载助手",
-  "version": "1.1.2",
-  "description": "在播放器右上角显示下载入口，识别 MP4、HLS 与静态 DASH 的地址和响应类型。",
+  "version": "1.2.0",
+  "description": "在播放器右上角显示下载入口，将 B 站公开投稿、MP4、HLS 与静态 DASH 添加到主下载队列。",
   "permissions": [
     "contextMenus",
     "storage",

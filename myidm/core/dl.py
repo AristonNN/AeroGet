@@ -213,6 +213,7 @@ class Task:
     phase: Optional[Callable[[str], None]] = None
     budget: rec.SpaceBudget = field(default_factory=rec.SpaceBudget)
     expected: dict | None = None
+    detect_media: Optional[Callable] = None
     _index: rec.BlockIndex = field(default_factory=rec.BlockIndex)
     _last_space: float = 0
     _verified: bool = False
@@ -336,6 +337,8 @@ class Task:
         try:
             size, ranges, headers = await conn.negotiate()
             rec.check_type(headers, self.dest, self.url)
+            if self.detect_media and not self.expected and not self.part_path.exists() and not self.state_path.exists() and not rec.backup(self.state_path).exists():
+                self.detect_media(headers, conn.url)
             if self.expected:
                 rec.check_expected(headers,size,self.expected)
             if ranges and size <= 0:

@@ -202,23 +202,24 @@ def parse_mpd(raw, base):
     return videos, max(tracks["audio"], key=lambda x: x.bandwidth), duration
 
 
-async def download_dash(url, dest, *, proxy=None, on_progress=None, local_remux=None, choose=None):
+async def download_dash(url, dest, *, proxy=None, on_progress=None, local_remux=None, choose=None, bilibili=False):
     dest = Path(dest)
     if not isinstance(local_remux, Remuxer) or dest.suffix.lower() != ".mp4":
         raise DashError("请从配套入口启动，DASH 需要通过校验的 FFmpeg。")
     exe = await asyncio.to_thread(local_remux.checked_exe)
-    route = _CheckedRoute(proxy if isinstance(proxy, routes.Route) else routes.Route(proxy), url)
+    base = proxy if isinstance(proxy, routes.Route) else routes.Route(proxy)
     async with asyncio.timeout(DOWNLOAD_TIMEOUT):
-        async with _response(
-            _absolute(url),
-            route,
-            limit=MAX_MANIFEST_BYTES,
-            timeout=MANIFEST_TIMEOUT,
-            complete=False,
-            dash=True,
-        ) as (final, stream):
-            raw = b"".join([part async for part in stream])
-        videos, audio, duration = await asyncio.to_thread(parse_mpd, raw, final)
+        if bilibili:
+            from .bilibili import resolve
+            route, (videos, audio, duration) = await resolve(url, base)
+        else:
+            route = _CheckedRoute(base, url)
+            async with _response(
+                _absolute(url), route, limit=MAX_MANIFEST_BYTES, timeout=MANIFEST_TIMEOUT,
+                complete=False, dash=True, stage="DASH 清单",
+            ) as (final, stream):
+                raw = b"".join([part async for part in stream])
+            videos, audio, duration = await asyncio.to_thread(parse_mpd, raw, final)
         index = await choose([v.label for v in videos]) if len(videos) > 1 and choose else 0
         selected = videos[index]
         total = len(selected.urls) + len(audio.urls)
@@ -238,7 +239,9 @@ async def download_dash(url, dest, *, proxy=None, on_progress=None, local_remux=
                             route,
                             limit=limit,
                             timeout=SEGMENT_TIMEOUT if parts else DOWNLOAD_TIMEOUT,
-                            complete=True,
+                            complete=True, meter=on_progress,
+                            stage="视频轨道" if name=="video.mp4" else "音频轨道",
+                            referer=route.page if bilibili else None,
                         ) as (_, stream):
                             prefix = bytearray()
                             async for data in stream:

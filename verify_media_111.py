@@ -378,8 +378,8 @@ def edge(root, web, source, exe, digest):
                 print("PASS popup MP4 + HLS + DASH, token source excluded", flush=True)
                 popup.locator("#sources li").filter(has_text="main.mpd").get_by_role("button").click()
                 popup.get_by_text("已接单", exact=False).first.wait_for()
-                inspect(exe, await_result("main.mp4"), 90)
-                print("PASS Edge -> choose DASH 90p -> MP4 with AAC", flush=True)
+                inspect(exe, await_result("main.mp4"), 180)
+                print("PASS Edge -> auto DASH 180p -> MP4 with AAC", flush=True)
                 page.bring_to_front()
                 page.goto(source + "/two.html")
                 mounts = page.locator('aside[aria-label="AeroGet 播放器下载"]:visible')
@@ -449,6 +449,29 @@ def edge(root, web, source, exe, digest):
                 page.evaluate("window.dispatchEvent(new Event('resize'))")
                 mounts.first.wait_for(state="hidden")
                 print("PASS hover preview -> Edge Save As call only, nodownload respected",flush=True)
+                from myidm.core import bilibili
+                from myidm.core.dash import Track
+                from myidm.core.hls_download import _CheckedRoute
+                fakepage="https://www.bilibili.com/video/BV1Fb4111732/?p=2"
+                def mock_bili(route):
+                    if route.request.url.startswith(fakepage):
+                        route.fulfill(content_type="text/html",body=(
+                            '<div id="bilibili-player"><video src="/fixture.mp4" width="400" autoplay muted loop></video></div>'))
+                    else:
+                        route.fulfill(status=200,content_type="video/mp4",body=(web/"movie90.mp4").read_bytes())
+                async def fake_resolve(url,base):
+                    assert url==fakepage
+                    route=_CheckedRoute(base,source)
+                    route.page=fakepage
+                    return route,([Track("90p",(source+"/v90.mp4",),500000,90)],
+                                  Track("AAC",(source+"/a.m4a",),50000,0),3)
+                with patch.object(bilibili,"resolve",fake_resolve):
+                    page.route("https://www.bilibili.com/**",mock_bili)
+                    page.goto(fakepage+"&spm_id_from=tracking")
+                    mounts.first.wait_for()
+                    mounts.first.click()
+                    inspect(exe,await_result("BV1Fb4111732-P2.mp4"),90)
+                    print("PASS Bilibili P2 Edge click -> main queue -> merged local audio/video",flush=True)
                 opts.bring_to_front()
                 opts.uncheck("#playerFloatEnabled")
                 page.bring_to_front()
@@ -465,16 +488,10 @@ def edge(root, web, source, exe, digest):
             shown = set()
             while not job.done():
                 app.processEvents()
-                dlg = win.video_dialog
-                if dlg and dlg.quality.isVisible():
-                    assert dlg.quality.count() == 2 and "90p" in dlg.quality.itemText(1)
-                    dlg.quality.setCurrentIndex(1)
-                    dlg.confirm_quality.click()
-                if dlg and dlg.status_line.text() not in shown:
-                    line = dlg.status_line.text()
-                    shown.add(line)
-                    if "失败" in line:
-                        print("desktop", line, flush=True)
+                for it in win.items:
+                    if it.error and it.error not in shown:
+                        shown.add(it.error)
+                        print("desktop",it.error,flush=True)
                 time.sleep(0.01)
             job.result()
     finally:

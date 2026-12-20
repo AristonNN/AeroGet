@@ -35,7 +35,8 @@ function pageLinks() {
     try {
       const url = new URL(value, document.baseURI);
       if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) continue;
-      if (/\.(m3u8|mpd)$/i.test(url.pathname)) continue;
+      if (/\.(m4s|cmfv|cmfa|ts|key)$/i.test(url.pathname)) continue;
+      if (url.hostname==="fd.aigei.com" && url.searchParams.has("token")) continue;
       url.hash = "";
       urls.add(url.href);
       if (urls.size > 1000) break;

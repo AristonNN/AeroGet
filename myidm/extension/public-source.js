@@ -11,6 +11,16 @@ function edgePreview(raw, page) {
   } catch {return false;}
 }
 // Only pass the site's original resource address, never cookies or custom headers.
+function biliPage(raw) {
+  try {
+    const u=new URL(raw);
+    if (u.origin!=="https://www.bilibili.com" || u.username || u.password ||
+        !/^\/video\/(BV[a-z0-9]{10}|av[1-9]\d{0,17})\/?$/i.test(u.pathname)) return null;
+    const p=u.searchParams.get("p") || "1";
+    if (!/^[1-9]\d{0,4}$/.test(p) || u.searchParams.getAll("p").length>1) return null;
+    return u.origin+u.pathname.replace(/\/?$/,"/")+(p==="1"?"":"?p="+p);
+  } catch {return null;}
+}
 function ordinaryMedia(kind) {
   return /^(?:3gp|asf|avi|flv|m4v|mkv|mov|mpe|mpeg|mpg|ogv|qt|rm|rmvb|vob|wmv|webm|mp3|aac|aif|m4a|mpa|ogg|ra|wav|wma)$/i.test(kind || "");
 }
@@ -20,6 +30,7 @@ function mediaKind(value) {
   catch {return null;}
 }
 function publicSource(raw, base, kind) {
+  if (kind==="bili") return biliPage(raw);
   if (typeof raw !== "string" || !raw || /[\s\\]/.test(raw) || raw.length>4096) return null;
   try {
     const u=new URL(raw,base);

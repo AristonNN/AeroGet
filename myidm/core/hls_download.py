@@ -110,9 +110,11 @@ class _CheckedRoute(routes.Route):
 @asynccontextmanager
 async def _response(
     url: str, route: _CheckedRoute, *, limit: int, timeout: int, complete: bool, dash=False, require_mp4=False,
-    stage: str = "",
+    stage: str = "", meter=None, referer=None,
 ):
-    conn = net.Conn(url, proxy=route)
+    if hasattr(meter,"checkpoint"):
+        await meter.checkpoint()
+    conn = net.Conn(url, proxy=route, headers={"Referer":referer}) if referer else net.Conn(url, proxy=route)
     try:
         async with asyncio.timeout(timeout):
             status, headers = await conn.request()
@@ -149,6 +151,8 @@ async def _response(
                     if size > limit:
                         raise HLSDownloadError("媒体响应已超过大小限制")
                     route.check()
+                    if hasattr(meter, "receive"):
+                        await meter.receive(len(chunk), int(length or 0), size)
                     yield chunk
                 if not size:
                     raise HLSDownloadError("媒体响应为空")
@@ -242,13 +246,13 @@ def _publish(temp: Path, dest: Path) -> Path:
     raise HLSDownloadError("无法生成不冲突的下载文件名")
 
 
-async def _stream_segment(address, route, file, written, index):
+async def _stream_segment(address, route, file, written, index, meter):
     frame = _TSFraming()
     limit = min(MAX_SEGMENT_BYTES, MAX_TOTAL_BYTES - written)
     if limit <= 0:
         raise HLSDownloadError("HLS 下载超过总大小限制")
     async with _response(address, route, limit=limit, timeout=SEGMENT_TIMEOUT, complete=True,
-                         stage=f"第 {index} 个视频分片") as (_, stream):
+                         meter=meter, stage=f"第 {index} 个视频分片") as (_, stream):
         async for data in stream:
             frame.add(data)
             if file.write(data) != len(data):
@@ -274,7 +278,7 @@ async def _remux_download(plan, route, dest, local_remux, on_progress):
             epochs.append((filename, dur))
             with root.joinpath(filename).open("xb") as fd:
                 for n in range(a, starts[i + 1]):
-                    written = await _stream_segment(plan.segments[n], route, fd, written, n + 1)
+                    written = await _stream_segment(plan.segments[n], route, fd, written, n + 1, on_progress)
                     if on_progress is not None:
                         on_progress(n + 1, total, written)
                     await asyncio.sleep(0)
@@ -335,7 +339,7 @@ async def download_hls(
                 if on_progress is not None:
                     on_progress(0, total, 0)
                 for index, address in enumerate(segments, start=1):
-                    written = await _stream_segment(address, route, file, written, index)
+                    written = await _stream_segment(address, route, file, written, index, on_progress)
                     if on_progress is not None:
                         on_progress(index, total, written)
                     # Last progress callback can cooperatively request cancellation.
@@ -382,7 +386,7 @@ async def download_clear_mp4(
         target = Path(temp_dir) / "video.mp4"
         async with asyncio.timeout(DOWNLOAD_TIMEOUT):
             async with _response(
-                url, route, limit=MAX_BYTES, timeout=DOWNLOAD_TIMEOUT, complete=True, require_mp4=unnamed
+                url, route, limit=MAX_BYTES, timeout=DOWNLOAD_TIMEOUT, complete=True, require_mp4=unnamed, meter=on_progress
             ) as (
                 _,
                 stream,
@@ -394,6 +398,8 @@ async def download_clear_mp4(
                     fd.flush()
                     os.fsync(fd.fileno())
             try:
+                if on_progress:
+                    on_progress(1, 1, target.stat().st_size)
                 await check_clear_mp4(local_remux, target)
             except RemuxError as exc:
                 raise HLSDownloadError(str(exc)) from exc

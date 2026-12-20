@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
-API_VERSION = "1.1.2"
+API_VERSION = "1.2.0"
 MAX_BODY = 16 * 1024
 VIDEO_CAPABILITY = "hls-download-v1"
 VIDEO_MP4_CAPABILITY = "clear-video-mp4-v1"
@@ -25,7 +25,7 @@ _VIDEO_REQUEST_ID = re.compile(r"[a-f0-9]{32}")
 
 def api_config_path() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home())
-    return Path(base) / "myidm-v112-independent" / "api.json"
+    return Path(base) / "myidm-v120-independent" / "api.json"
 
 
 def load_or_create_api_config() -> dict:
@@ -341,7 +341,7 @@ class LocalApiServer:
         import hashlib
 
         identity = hashlib.sha256((kind + "\n" + url).encode()).hexdigest()
-        if not self._video_lock.acquire(timeout=0.15):
+        if not self._video_lock.acquire(timeout=2.0):
             return 409, {"ok": False, "error": "video-busy"}
         try:
             prior = self._video_receipts.get(request_id)
@@ -366,7 +366,7 @@ class LocalApiServer:
             self._video_receipts.move_to_end(request_id)
             if len(self._video_receipts) > 64:
                 self._video_receipts.popitem(last=False)
-            return 202, {"ok": True, "accepted": True, "duplicate": False, "request_id": request_id}
+            return 202, {"ok": True, "accepted": True, "duplicate": bool(result.get("duplicate")), "request_id": request_id}
         finally:
             self._video_lock.release()
 

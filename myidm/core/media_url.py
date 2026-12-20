@@ -27,6 +27,12 @@ def public_query(value):
 
 
 def media_address(value, kind=None):
+    if kind=="bili":
+        from .bilibili import page_url
+        try:
+            return isinstance(value,str) and 0<len(value)<180 and page_url(value)==value
+        except ValueError:
+            return False
     if (
         not isinstance(value, str)
         or not value.isascii()

@@ -30,6 +30,10 @@ def canonical(url):
     """Preserve signed queries, path case and escapes. Fragments never reach HTTP."""
     if not isinstance(url, str) or len(url) > 16384 or any(c.isspace() or ord(c) < 32 for c in url):
         raise ValueError("链接格式不正确")
+    from .core.bilibili import page_url
+    page = page_url(url)
+    if page:
+        return page
     parts = urlsplit(url)
     if (
         parts.scheme not in ("http", "https")
@@ -57,6 +61,10 @@ def key(url):
 
 
 def filename(url):
+    from .core.bilibili import page_url
+    if page_url(url):
+        from .media_ui import filename as media_filename
+        return media_filename(url)
     return safe_filename(unquote(urlsplit(url).path.rsplit("/", 1)[-1]) or "download.bin")
 
 

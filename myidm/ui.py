@@ -1,4 +1,4 @@
-"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v1.1.2）。"""
+"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v1.2.0）。"""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ from PySide6.QtWidgets import (
 
 from . import batch, handoff
 from .appearance import ThemeController, appearance_stylesheet
-from .media_ui import VideoDialog, manual_video_link
+from . import media_ui as media
 from .speed_panel import SegmentPanel, SpeedChart
 from .core import proxy as routes
 from .core import recovery
@@ -117,7 +117,7 @@ class Item:
     headers: dict[str, str] = field(default_factory=dict)
     checksum: str = ""
     limit_kb: int = 0
-    task: Optional[Task] = None
+    task: Task | media.MediaTask | None = None
     atask: Optional[Future] = None
     status: str = "排队"
     total: int = 0
@@ -131,6 +131,9 @@ class Item:
     resume_on_open: bool = False
     done_at_start: int = 0
     ticket: str = ""
+    media: str = ""
+    fraction: float = 0.0
+    media_note: str = ""
 
 
 class Bridge(QObject):
@@ -141,7 +144,8 @@ class Bridge(QObject):
     phase = Signal(object, str)
     log = Signal(str)
     external_added = Signal(object, object)  # payload, Future
-    video_requested = Signal(str, str, object)  # HLS URL, Future
+    video_requested = Signal(str, str, object)
+    media_progress = Signal(object, object)
     handoff_preflight = Signal(object, object)  # request, failure
 
 
@@ -173,12 +177,11 @@ class Runner(QThread):
 class MainWindow(RecoveryControls, QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AeroGet · 视频下载 v1.1.2")
+        self.setWindowTitle("AeroGet · 下载管理器 v1.2.0")
         self.setWindowIcon(QIcon(str(_ICON_PATH)))
         self._screen_hooked = False
         self._fit_available_screen(self.screen(), initial=True)
         self._closing = False
-        self.video_dialog = None
         self._saved = None
         self._queue_read_error = False
         self.runner = Runner()
@@ -192,6 +195,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.bridge.phase.connect(self._on_phase)
         self.bridge.failed.connect(self._on_failure)
         self.bridge.progress.connect(self._on_progress)
+        self.bridge.media_progress.connect(self._on_media_progress)
         self.bridge.state.connect(self._on_state)
         self.bridge.renamed.connect(self._on_renamed)
         self.bridge.log.connect(self._log)
@@ -373,7 +377,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         left.addSpacing(10)
         foot = QHBoxLayout()
         foot.setContentsMargins(11, 0, 10, 0)
-        foot.addWidget(self._label("v1.1.2", "version"))
+        foot.addWidget(self._label("v1.2.0", "version"))
         foot.addStretch()
         self.btn_theme = self._btn("", "sun", self.toggle_theme, tip="切换主题")
         foot.addWidget(self.btn_theme)
@@ -462,7 +466,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.e_url = QLineEdit()
         self.e_url.setClearButtonEnabled(True)
         self.e_url.setObjectName("url")
-        self.e_url.setPlaceholderText("粘贴 HTTP / HTTPS 下载链接，按 Enter 开始")
+        self.e_url.setPlaceholderText("粘贴文件链接、视频链接或 BV 号，按 Enter 下载")
         self.link_action = self.e_url.addAction(QIcon(), QLineEdit.LeadingPosition)
         self.e_url.returnPressed.connect(self.do_add)
         self.btn_paste = self._btn(" 剪贴板", "clipboard", self.do_paste, "secondary", "从剪贴板添加并下载")
@@ -475,12 +479,7 @@ class MainWindow(RecoveryControls, QMainWindow):
             "粘贴多个链接并选择下载文件",
         )
         self.btn_add = self._btn(" 添加下载", "add", self.do_add, "primary", "添加下载", "#FFFFFF")
-        self.btn_video = self._btn(
-            " 手动视频", "video", self.open_video, "secondary",
-            "手动添加 MP4 / WebM，或经确认下载未加密 M3U8",
-        )
-        self.btn_video.setAccessibleName("手动视频下载")
-        for w in (self.e_url, self.btn_paste, self.btn_batch, self.btn_video, self.btn_add):
+        for w in (self.e_url, self.btn_paste, self.btn_batch, self.btn_add):
             w.setFixedHeight(44)
             entry.addWidget(w, 1 if w is self.e_url else 0)
         body.addLayout(entry)
@@ -848,7 +847,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         url = text.strip()
         if url.startswith(("http://", "https://")):
             self.e_url.setText(url)
-            self.e_url.setFocus()
+            self.do_add()
             event.acceptProposedAction()
 
     def select_view(self, index):
@@ -959,14 +958,18 @@ class MainWindow(RecoveryControls, QMainWindow):
         )
         self.update_buttons()
 
+    @staticmethod
+    def _suspended(it):
+        return bool(it.media and it.task and it.task.paused and it.atask is not None and it.status in ("排队","已暂停") and not it.delete_on_cancel)
+
     def update_buttons(self):
         rows = self._selected_rows()
         selected = [self.items[r] for r in rows if r < len(self.items)]
-        active = any(it.status in recovery.ACTIVE + recovery.WAITING + ("排队",) for it in selected)
+        active = any(it.status in recovery.ACTIVE + recovery.WAITING + ("排队",) and not (it.media and it.status=="校验中") for it in selected)
         self.btn_resume.setText("暂停" if active else "继续")
         self.btn_resume.setIcon(QIcon(self.icon_pix("pause" if active else "play")))
         self.btn_resume.setEnabled(
-            active or any(it.status == "已暂停" and it.atask is None for it in selected)
+            active or any(it.status == "已暂停" and (it.atask is None or self._suspended(it)) for it in selected)
         )
         self.btn_retry.setEnabled(
             any(it.status in recovery.ISSUES + recovery.WAITING and it.atask is None for it in selected)
@@ -988,10 +991,11 @@ class MainWindow(RecoveryControls, QMainWindow):
         else:
             for r in indices:
                 it = self.items[r]
-                if it.status == "已暂停" and it.atask is None:
+                if it.status == "已暂停" and (it.atask is None or self._suspended(it)):
                     it.status = "排队"
                     it.attempt = 0
-                    it.task = None
+                    if it.atask is None:
+                        it.task = None
                     self._refresh_row(r)
         self._schedule()
         self._save_queue()
@@ -1081,7 +1085,8 @@ class MainWindow(RecoveryControls, QMainWindow):
             ("应用下载设置中的代理…", self.replace_proxy),
         ):
             action = menu.addAction(label)
-            action.setEnabled(bool(self._one_stopped()))
+            stopped = self._one_stopped()
+            action.setEnabled(bool(stopped and (not stopped.media or func==self.replace_proxy)))
             action.triggered.connect(func)
 
     def more_actions(self):
@@ -1134,7 +1139,11 @@ class MainWindow(RecoveryControls, QMainWindow):
                     status=status,
                     error=rec.get("error", ""),
                     ticket=rec.get("ticket", ""),
+                    media=rec.get("media", ""),
                 )
+                if item.media:
+                    if item.media not in ("bili","mp4","mpd","m3u8") or media.classify(item.url,item.media)[1]!=item.media:
+                        raise ValueError("视频类型与网址不匹配")
                 self._restore_progress(item)
                 if interrupted and item.dest.exists() and not recovery.sidecars(item.dest)[0].exists():
                     item.status = "需要处理"
@@ -1160,6 +1169,8 @@ class MainWindow(RecoveryControls, QMainWindow):
             part = item.dest.with_name(item.dest.name + ".part")
             if item.status == "完成" and item.dest.is_file():
                 item.done = item.total = item.dest.stat().st_size
+            elif item.media:
+                return
             elif state.exists() or recovery.backup(state).exists():
                 data, _ = recovery.read_record(state)
                 item.total = data["size"]
@@ -1186,6 +1197,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 items.append(
                     {
                         "url": it.url,
+                        "media": it.media,
                         "ticket": it.ticket,
                         "dest": str(it.dest),
                         "conns": it.conns,
@@ -1265,7 +1277,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         eta = (it.total - it.done) / it.speed if it.speed and it.total > it.done else 0
         vals = (
             name,
-            fmt_bytes(it.total) if it.total or it.status == "完成" else "—",
+            fmt_bytes(it.total) if it.total or it.status == "完成" else (fmt_bytes(it.done)+" 已收" if it.media and it.done else "—"),
             "—",
             fmt_speed(it.speed) if it.status == "下载中" else "—",
             (
@@ -1273,7 +1285,8 @@ class MainWindow(RecoveryControls, QMainWindow):
                 if it.retry_at and it.status in recovery.WAITING
                 else (fmt_eta(eta) if eta else "—")
             ),
-            it.status,
+            ({"准备":"解析中","校验中":"合并校验" if it.media!="mp4" else "校验中"}.get(it.status,it.status)
+             if it.media else it.status),
         )
         for c, v in enumerate(vals):
             cell = self.table.item(row, c)
@@ -1287,9 +1300,9 @@ class MainWindow(RecoveryControls, QMainWindow):
                 cell.setToolTip(str(it.dest))
             elif c == 2:
                 cell.setData(
-                    Qt.UserRole, 1.0 if it.status == "完成" else (it.done / it.total if it.total else None)
+                    Qt.UserRole, 1.0 if it.status == "完成" else (it.fraction if it.media else (it.done / it.total if it.total else None))
                 )
-                cell.setToolTip(fmt_bytes(it.done) + " / " + (fmt_bytes(it.total) if it.total else "未知"))
+                cell.setToolTip((it.media_note+" · " if it.media_note else "") + fmt_bytes(it.done) + " / " + (fmt_bytes(it.total) if it.total else "未知"))
             elif c == 5:
                 cell.setToolTip(routes.MODES[routes.mode_of(it.proxy)] + "\n" + (it.error or it.status))
         self.filter_row(row)
@@ -1329,45 +1342,11 @@ class MainWindow(RecoveryControls, QMainWindow):
         text = cb.text().strip()
         if len(batch.LINK.findall(text)) > 1:
             self.open_batch(text)
-        elif text.startswith("http"):
+        elif text.lower().startswith(("http","bv","av")):
             self.e_url.setText(text)
             self.do_add()
         else:
             QMessageBox.information(self, "提示", "剪贴板里没有 http 链接")
-
-    def open_video(self):
-        if self._closing:
-            return None
-        if self.video_dialog is None:
-            dlg = VideoDialog(self, self.runner, self._video_destination)
-            dlg.direct_requested.connect(self._add_video_direct)
-            self.video_dialog = dlg
-        dlg = self.video_dialog
-        if not dlg.running and not dlg.isVisible():
-            try:
-                initial, _ = manual_video_link(self.e_url.text())
-            except ValueError:
-                initial = ""
-            if initial:
-                dlg.url_field.setText(initial)
-        dlg.show()
-        dlg.raise_()
-        dlg.activateWindow()
-        dlg.url_field.setFocus()
-        return dlg
-
-    def _add_video_direct(self, url):
-        self.e_url.setText(url)
-        self.do_add()  # Existing naming, file categories, proxy, queue and recovery.
-
-    def _video_destination(self, url, suffix=".ts"):
-        proxy = self.selected_proxy()
-        base = Path(self.e_dir.text().strip() or str(self.download_dir))
-        source_name = safe_filename(unquote(urlsplit(url).path.rsplit("/", 1)[-1]) or "video.m3u8")
-        name = safe_filename(Path(source_name).stem + suffix)
-        if self.cb_cat.isChecked():
-            base = base / _category(name)
-        return self._unique_for_items(base / name), proxy
 
     def open_batch(self, text="", from_page=False):
         if self.batch_dialog is not None and self.batch_dialog.isVisible():
@@ -1384,14 +1363,16 @@ class MainWindow(RecoveryControls, QMainWindow):
         dlg.open()
         return dlg
 
-    def _incoming(self, url, proxy):
-        name = batch.filename(url)
+    def _incoming(self, url, proxy, hint=""):
+        url, kind = media.classify(url,hint)
+        name = media.filename(url) if kind else batch.filename(url)
         base = Path(self.e_dir.text().strip() or str(self.download_dir))
         if self.cb_cat.isChecked():
             base = base / _category(name)
         return Item(
             url=url,
             dest=self._unique_for_items(base / name),
+            media=kind,
             conns=self.sp_conns.value(),
             proxy=proxy,
             limit_kb=self.sp_task_limit.value(),
@@ -1406,7 +1387,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         before = len(self.items)
         try:
             for raw in urls:
-                url = batch.canonical(raw)
+                url = media.page_url(raw) or batch.canonical(raw)
                 if url not in existing:
                     self.items.append(self._incoming(url, proxy))
                     existing.add(url)
@@ -1462,19 +1443,27 @@ class MainWindow(RecoveryControls, QMainWindow):
         if self._closing:
             fut.set_result((503, {"error": "desktop-closing"}))
             return
-        if self.video_dialog is not None and self.video_dialog.running:
-            fut.set_result((409, {"error": "video-busy"}))
-            return
         try:
-            dlg = self.open_video()
-            dlg.url_field.setText(url)
-            dlg._start(from_extension=True,media_kind=kind)
-            if dlg.running:
-                fut.set_result((202, {"accepted": True}))
-            else:
-                fut.set_result((500, {"error": "video-queue-failed"}))
+            item = self._incoming(url, self.selected_proxy(), kind)
+            _, duplicate = self._enqueue(item)
+            fut.set_result((202, {"accepted": True, "duplicate": duplicate}))
         except Exception:
             fut.set_result((500, {"error": "video-queue-failed"}))
+
+    def _enqueue(self, item):
+        for row, old in enumerate(self.items):
+            if batch.key(old.url)==batch.key(item.url) and old.status in recovery.ACTIVE + recovery.WAITING + ("排队","已暂停"):
+                return row + 1, True
+        self.items.append(item)
+        if not self._save_queue():
+            self.items.pop()
+            raise OSError("队列写入失败")
+        row = len(self.items)-1
+        self.table.insertRow(row)
+        self._refresh_row(row)
+        self._log(f"添加：{item.dest.name}")
+        self._schedule()
+        return row + 1, False
 
     def _on_handoff_preflight(self, request, failure) -> None:
         self.handoff_gate.finish(request, failure)
@@ -1500,45 +1489,18 @@ class MainWindow(RecoveryControls, QMainWindow):
             if not (url.startswith("http://") or url.startswith("https://")):
                 fut.set_result({"ok": False, "error": "only http/https allowed", "status_code": 400})
                 return
-            for row, it in enumerate(self.items):
-                if batch.key(it.url) == batch.key(
-                    url
-                ) and it.status in recovery.ACTIVE + recovery.WAITING + ("排队", "已暂停"):
-                    fut.set_result({"ok": True, "id": row + 1, "duplicate": True})
-                    return
-            name = safe_filename(unquote(urlsplit(url).path.rsplit("/", 1)[-1]) or "download.bin")
-            base = Path(self.e_dir.text().strip() or str(self.download_dir))
-            if self.cb_cat.isChecked():
-                base = base / _category(name)
-            dest = self._unique_for_items(base / name)
-            headers = self._parse_headers()
-            page_url = payload.get("page_url")
-            if isinstance(page_url, str) and (
-                page_url.startswith("http://") or page_url.startswith("https://")
-            ):
-                headers["Referer"] = page_url
-            user_agent = payload.get("user_agent")
-            if isinstance(user_agent, str) and user_agent.strip():
-                headers["User-Agent"] = user_agent.strip()
-            item = Item(
-                url=url,
-                dest=dest,
-                conns=self.sp_conns.value(),
-                proxy=self.selected_proxy(),
-                headers=headers,
-                checksum=self.e_checksum.text().strip(),
-                limit_kb=self.sp_task_limit.value(),
-                status="排队",
-            )
-            self.items.append(item)
-            if not self._save_queue():
-                self.items.pop()
-                raise OSError("队列写入失败")
-            self.table.insertRow(len(self.items) - 1)
-            self._refresh_row(len(self.items) - 1)
-            self._log(f"浏览器添加：{name}")
-            self._schedule()
-            fut.set_result({"ok": True, "id": len(self.items), "status": "queued"})
+            item = self._incoming(url, self.selected_proxy())
+            if not item.media:
+                item.headers = self._parse_headers()
+                page_url = payload.get("page_url")
+                if isinstance(page_url,str) and page_url.startswith(("http://","https://")):
+                    item.headers["Referer"] = page_url
+                user_agent = payload.get("user_agent")
+                if isinstance(user_agent,str) and user_agent.strip():
+                    item.headers["User-Agent"] = user_agent.strip()
+                item.checksum = self.e_checksum.text().strip()
+            index, duplicate = self._enqueue(item)
+            fut.set_result({"ok": True, "id":index, "duplicate":duplicate, "status":"queued"})
         except ValueError as exc:
             fut.set_result({"ok": False, "error": str(exc), "status_code": 400})
         except Exception as exc:  # noqa: BLE001
@@ -1580,7 +1542,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 "1. 在 Edge 打开 edge://extensions，开启“开发人员模式”\n"
                 f"2. 点“加载已解压的扩展”，选择 {Path(__file__).resolve().parent / 'extension'} 文件夹\n"
                 "3. 打开扩展选项，填入上面的端口和 Token，点“验证并保存配对”\n"
-                "4. 右键选择「用 AeroGet 下载」，或点击扩展提取当前页链接。\n5. 自动接管请使用随包 1.1.2 扩展。FlClash 请开启系统代理后选择「跟随系统代理」。"
+                "4. 右键选择「用 AeroGet 下载」，或点击扩展提取当前页链接。\n5. 自动接管请使用随包 1.2.0 扩展。FlClash 请开启系统代理后选择「跟随系统代理」。"
             )
         )
         layout.addStretch(1)
@@ -1595,51 +1557,36 @@ class MainWindow(RecoveryControls, QMainWindow):
             self.open_batch(url)
             return
         try:
-            valid = url.startswith(("http://", "https://")) and urlsplit(url).hostname
-        except ValueError:
-            valid = False
-        if not valid:
-            QMessageBox.warning(self, "提示", "请填写 http/https 链接")
+            url = media.page_url(url) or batch.canonical(url)
+            item = self._incoming(url,self.selected_proxy())
+            if not item.media:
+                item.headers = self._parse_headers()
+                item.checksum = self.e_checksum.text().strip()
+            index, _ = self._enqueue(item)
+        except (ValueError, OSError, routes.ConfigurationError) as exc:
+            QMessageBox.warning(self, "无法添加下载", str(exc))
             return
-        try:
-            proxy = self.selected_proxy()
-        except routes.ConfigurationError as exc:
-            QMessageBox.warning(self, "请检查下载设置", str(exc))
-            return
-        name = safe_filename(unquote(urlsplit(url).path.rsplit("/", 1)[-1]) or "download.bin")
-        base = Path(self.e_dir.text().strip() or str(self.download_dir))
-        if self.cb_cat.isChecked():
-            base = base / _category(name)
-        dest = self._unique_for_items(base / name)
-        item = Item(
-            url=url,
-            dest=dest,
-            conns=self.sp_conns.value(),
-            proxy=proxy,
-            headers=self._parse_headers(),
-            checksum=self.e_checksum.text().strip(),
-            limit_kb=self.sp_task_limit.value(),
-            status="排队",
-        )
-        self.items.append(item)
-        self.table.insertRow(len(self.items) - 1)
-        self._refresh_row(len(self.items) - 1)
         self.e_url.clear()
-        self._log(f"添加：{name}")
         self.search.clear()
+        self.type_filter.setCurrentIndex(0)
         self.select_view(0)
-        self._save_queue()
-        self._schedule()
+        self.table.selectRow(index-1)
+        self.table.scrollToItem(self.table.item(index-1,0))
 
     def _schedule(self) -> None:
         if self._closing:
             return
         max_tasks = self.sp_tasks.value()
-        running = sum(1 for it in self.items if it.atask is not None)
+        running = sum(1 for it in self.items if it.atask is not None and not self._suspended(it))
         for row, it in enumerate(self.items):
             if running >= max_tasks:
                 break
-            if it.status == "排队" and it.atask is None:
+            if it.status=="排队" and self._suspended(it):
+                it.status="下载中"
+                it.task.resume()
+                self._refresh_row(row)
+                running += 1
+            elif it.status == "排队" and it.atask is None:
                 self._start(row)
                 running += 1
         self.summary()
@@ -1664,31 +1611,39 @@ class MainWindow(RecoveryControls, QMainWindow):
         def log_msg(msg: str) -> None:
             self.bridge.log.emit(f"[{item.dest.name}] {msg}")
 
-        task = Task(
-            url=item.url,
-            dest=item.dest,
-            conns=item.conns,
-            proxy=item.proxy,
-            headers=item.headers,
-            progress=progress,
-            log=log_msg,
-            checksum=item.checksum,
-            limiter=limiter,
-            retries=2 if self.policy.network and (not item.proxy or self.policy.proxy) else 1,
-            policy=self.policy,
-            budget=self.budget,
-            phase=lambda status: self.bridge.phase.emit(item, status),
-            renamed=lambda p: self.bridge.renamed.emit(item, str(p)),
-        )
+        if item.media:
+            item.done = item.total = 0
+            item.fraction, item.media_note = 0.0, "正在解析视频"
+            task = media.MediaTask(item,limiter,lambda *values:self.bridge.media_progress.emit(item,values))
+        else:
+            task = Task(
+                detect_media=media.detect if not item.ticket and not item.checksum else None,
+                url=item.url,
+                dest=item.dest,
+                conns=item.conns,
+                proxy=item.proxy,
+                headers=item.headers,
+                progress=progress,
+                log=log_msg,
+                checksum=item.checksum,
+                limiter=limiter,
+                retries=2 if self.policy.network and (not item.proxy or self.policy.proxy) else 1,
+                policy=self.policy,
+                budget=self.budget,
+                phase=lambda status: self.bridge.phase.emit(item, status),
+                renamed=lambda p: self.bridge.renamed.emit(item, str(p)),
+            )
         item.task = task
 
         async def run() -> None:
             try:
                 await task.run()
+                if item.media and task.dest != item.dest:
+                    self.bridge.renamed.emit(item,str(task.dest))
                 self.bridge.state.emit(item, "完成", "")
                 self.bridge.log.emit(f"完成：{task.dest}")
             except asyncio.CancelledError:
-                if item.delete_on_cancel:
+                if item.delete_on_cancel and not item.media:
                     try:
                         task.part_path.unlink(missing_ok=True)
                         task.state_path.unlink(missing_ok=True)
@@ -1705,6 +1660,32 @@ class MainWindow(RecoveryControls, QMainWindow):
 
         self._save_queue()
         item.atask = self.runner.submit(run())
+
+    def _on_media_progress(self, item, values):
+        if item not in self.items or item.atask is None or item.status not in recovery.ACTIVE:
+            return
+        item.done,item.total,item.speed,item.fraction,item.media_note,final = values
+        item.status = "校验中" if final else "下载中"
+        self._refresh_row(self.items.index(item))
+
+    def _on_failure(self, item, exc):
+        if (isinstance(exc, media.DetectedManifest) and not self._closing and
+                item.status in recovery.ACTIVE and item in self.items):
+            try:
+                replacement = self._incoming(item.url,item.proxy,str(exc))
+                if not self.cb_cat.isChecked() or item.dest.parent.name != _category(item.dest.name):
+                    replacement.dest = self._unique_for_items(item.dest.with_name(replacement.dest.name))
+                item.media, item.dest = replacement.media, replacement.dest
+                item.url = replacement.url
+                item.task = item.atask = None
+                item.status, item.headers = "排队", {}
+                self._refresh_row(self.items.index(item))
+                self._save_queue()
+                self._schedule()
+                return
+            except ValueError as invalid:
+                exc = invalid
+        super()._on_failure(item,exc)
 
     def _on_progress(self, item: Item, done, total, speed: float) -> None:
         if item not in self.items:
@@ -1728,6 +1709,10 @@ class MainWindow(RecoveryControls, QMainWindow):
         if it.task is not None and it.task.size:
             it.total = it.task.size
             it.done = it.task.done_bytes
+        if it.media and status!="完成":
+            it.task = None
+            it.media_note = ""
+            it.fraction = it.done = it.total = 0
         if status == "已取消":
             it.done = it.total = 0
         elif status == "完成":
@@ -1754,10 +1739,11 @@ class MainWindow(RecoveryControls, QMainWindow):
 
     def do_start_all(self) -> None:
         for row, it in enumerate(self.items):
-            if it.status in ("排队", "已暂停", "失败") + recovery.WAITING and it.atask is None:
+            if it.status in ("排队", "已暂停", "失败") + recovery.WAITING and (it.atask is None or self._suspended(it)):
                 it.status = "排队"
                 it.error = ""
-                it.task = None
+                if it.atask is None:
+                    it.task = None
                 it.delete_on_cancel = False
                 it.attempt = 0
                 it.retry_at = 0
@@ -1771,7 +1757,13 @@ class MainWindow(RecoveryControls, QMainWindow):
         for row in rows:
             it = self.items[row]
             it.resume_on_open = False
-            if it.atask is not None and it.status != "已取消":
+            if it.media and it.atask is not None and it.status != "已取消":
+                if it.status != "校验中":
+                    it.task.pause()
+                    it.status = "已暂停"
+                    it.speed = 0.0
+                    self._refresh_row(row)
+            elif it.atask is not None and it.status != "已取消":
                 it.status = "已暂停"
                 if it.task is not None:
                     it.task.pause()
@@ -1782,14 +1774,15 @@ class MainWindow(RecoveryControls, QMainWindow):
                 it.status = "已暂停"
                 self._refresh_row(row)
         self._save_queue()
-        self.summary()
+        self._schedule()
 
     def do_resume_all(self) -> None:
         for row, it in enumerate(self.items):
-            if it.status in ("已暂停", "失败") + recovery.WAITING and it.atask is None:
+            if it.status in ("已暂停", "失败") + recovery.WAITING and (it.atask is None or self._suspended(it)):
                 it.status = "排队"
                 it.error = ""
-                it.task = None
+                if it.atask is None:
+                    it.task = None
                 it.delete_on_cancel = False
                 it.attempt = 0
                 it.retry_at = 0
@@ -1818,7 +1811,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 it.task.pause()
             if it.atask is not None:
                 it.atask.cancel()
-            else:
+            elif not it.media:
                 try:
                     it.dest.with_name(it.dest.name + ".part").unlink(missing_ok=True)
                     it.dest.with_name(it.dest.name + ".idmstate").unlink(missing_ok=True)
@@ -1835,7 +1828,8 @@ class MainWindow(RecoveryControls, QMainWindow):
             if it.status in recovery.ISSUES + recovery.WAITING + ("已暂停",) and it.atask is None:
                 it.status = "排队"
                 it.error = ""
-                it.task = None
+                if it.atask is None:
+                    it.task = None
                 it.delete_on_cancel = False
                 it.attempt = 0
                 it.retry_at = 0
@@ -1850,7 +1844,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 if it.task is not None:
                     it.task.pause()
                 it.atask.cancel()
-            elif it.status != "完成":
+            elif it.status != "完成" and not it.media:
                 try:
                     it.dest.with_name(it.dest.name + ".part").unlink(missing_ok=True)
                     it.dest.with_name(it.dest.name + ".idmstate").unlink(missing_ok=True)
@@ -1902,8 +1896,10 @@ class MainWindow(RecoveryControls, QMainWindow):
             )
             message.setText(
                 f"网络  {routes.describe(it.proxy, it.url)}     校验  {it.checksum or '未设置'}"
+                + ("\n" + it.media_note if it.media_note else "")
                 + ("\n" + it.error if it.error else "")
             )
+            segments.setVisible(not it.media)
             segments.set_task(it.task)
 
         timer = QTimer(dlg)
@@ -1915,9 +1911,6 @@ class MainWindow(RecoveryControls, QMainWindow):
         dlg.deleteLater()
 
     def closeEvent(self, event):
-        if self.video_dialog is not None and self.video_dialog.defer_parent_close():
-            event.ignore()
-            return
         self._timer.stop()
         self._pulse.stop()
         self._visual_sort_timer.stop()
@@ -1955,7 +1948,7 @@ def main() -> int:
         try:
             import ctypes
 
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AeroGet.Independent.V112")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AeroGet.Independent.V120")
         except Exception:  # noqa: BLE001
             pass
     app = QApplication.instance() or QApplication([])

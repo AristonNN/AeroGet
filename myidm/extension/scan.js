@@ -58,6 +58,9 @@
     observe(recent);
     const hasProtected=videos.some(protectedPlayer);
     const found=new Map();
+    const page=window===top && biliPage(location.href);
+    if (page && !hasProtected && !videos.some(v=>v.controlsList?.contains("nodownload")))
+      found.set(page,{url:page,kind:"bili",source:"当前分 P · 自动选择公开画质",height:0});
     let restricted=false, blob=false;
     function add(raw,source,height=0) {
       if (!raw || found.size>=32) return;
