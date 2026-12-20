@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>AeroGet 扩展设置</title>
+  <style>
+    body { background: #1b1e24; color: #d7dae0; font-family: "Microsoft YaHei UI", sans-serif; margin: 24px; }
+    h1 { font-size: 18px; color: #fff; margin: 0 0 16px; }
+    .row { margin: 12px 0; }
+    label { display: inline-block; width: 70px; color: #9aa3b2; }
+    input { width: 360px; background: #23272f; color: #d7dae0; border: 1px solid #323844; border-radius: 6px; padding: 7px 8px; }
+    button { background: #2a2f39; color: #d7dae0; border: 1px solid #333a46; border-radius: 6px; padding: 7px 14px; cursor: pointer; }
+    button.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; }
+    #status { margin-top: 14px; white-space: pre-wrap; color: #9aa3b2; }
+    .hint { margin-top: 18px; color: #8b95a5; font-size: 12px; line-height: 1.7; }
+  </style>
+</head>
+<body>
+  <h1>AeroGet 扩展设置</h1>
+  <div class="row">
+    <label for="port">端口</label>
+    <input id="port" type="number" min="1" max="65535" value="8998">
+  </div>
+  <div class="row">
+    <label for="token">Token</label>
+    <input id="token" type="text" spellcheck="false" autocomplete="off" placeholder="从 AeroGet 的“浏览器扩展”对话框复制">
+  </div>
+  <div class="row">
+    <button id="save" class="primary">保存</button>
+    <button id="test">测试连接</button>
+  </div>
+  <div id="status"></div>
+  <div class="hint">
+    先在 AeroGet 点“浏览器扩展”，复制 Token；AeroGet 关闭时扩展无法连接。<br>
+    扩展只访问 127.0.0.1，不会上传 Token 到外网。
+  </div>
+  <script src="options.js"></script>
+</body>
+</html>
