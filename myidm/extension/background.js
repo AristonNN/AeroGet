@@ -30,7 +30,7 @@ function showBadge(text, color, clearAfter) {
 chrome.runtime.onInstalled.addListener(createMenu);
 chrome.runtime.onStartup.addListener(createMenu);
 
-chrome.contextMenus.onClicked.addListener(async (info) => {
+async function handleContextDownload(info) {
   if (info.menuItemId !== MENU_ID) return;
   const url = info.linkUrl || info.srcUrl || "";
   if (!/^https?:\/\//i.test(url)) {
@@ -48,7 +48,7 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
     const resp = await fetch(`http://127.0.0.1:${port}/add`, {
-      method: "POST",
+      method: "POST", redirect: "error", credentials: "omit",
       headers: {
         "Content-Type": "application/json",
         "X-AeroGet-Token": token
@@ -80,4 +80,7 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
       title: `AeroGet：发送失败（${err && err.message ? err.message : "未连接"}）`
     });
   }
-});
+}
+chrome.contextMenus.onClicked.addListener(handleContextDownload);
+
+importScripts("rules.js","handoff.js");

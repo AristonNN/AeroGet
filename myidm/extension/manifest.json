@@ -1,10 +1,19 @@
 {
   "manifest_version": 3,
-  "name": "AeroGet 右键下载（Edge）",
-  "version": "0.3.0",
-  "description": "在 Edge 右键菜单把链接、图片、视频、音频交给 AeroGet 下载。",
-  "permissions": ["contextMenus", "storage"],
-  "host_permissions": ["http://127.0.0.1/*"],
+  "name": "AeroGet 下载助手（Edge）",
+  "version": "0.7.0",
+  "description": "右键下载、提取当前页面链接，可按类型、大小与网站选择自动接管。",
+  "permissions": [
+    "contextMenus",
+    "storage",
+    "activeTab",
+    "scripting",
+    "downloads",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",

@@ -4,7 +4,11 @@ const $token = document.getElementById("token");
 const $status = document.getElementById("status");
 
 async function load() {
-  const stored = await chrome.storage.local.get(DEFAULTS);
+  const stored = await chrome.storage.local.get({...DEFAULTS,...AUTO_DEFAULTS});
+  document.getElementById("autoEnabled").checked = stored.autoEnabled === true;
+  for (const key of ["autoTypes","autoMin","autoSites","autoExclude"]) {
+    document.getElementById(key).value = stored[key];
+  }
   $port.value = stored.port || 8998;
   $token.value = String(stored.token || "");
 }
@@ -22,6 +26,13 @@ function readForm() {
 async function save() {
   try {
     const cfg = readForm();
+    cfg.autoEnabled = document.getElementById("autoEnabled").checked;
+    for (const key of ["autoTypes","autoSites","autoExclude"]) {
+      cfg[key] = document.getElementById(key).value.trim();
+    }
+    cfg.autoMin = document.getElementById("autoMin").valueAsNumber;
+    if (cfg.autoEnabled) compileRules(cfg);
+    if (!Number.isFinite(cfg.autoMin)) cfg.autoMin = AUTO_DEFAULTS.autoMin;
     await chrome.storage.local.set(cfg);
     $status.textContent = "已保存。";
     $status.style.color = "#22c55e";
@@ -44,6 +55,7 @@ async function test() {
   $status.style.color = "#9aa3b2";
   try {
     const resp = await fetch(`http://127.0.0.1:${cfg.port}/ping`, {
+      redirect: "error", credentials: "omit", signal: AbortSignal.timeout(5000),
       headers: { "X-AeroGet-Token": cfg.token }
     });
     const data = await resp.json().catch(() => ({}));

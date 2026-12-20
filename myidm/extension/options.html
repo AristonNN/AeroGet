@@ -6,7 +6,16 @@
   <style>
     body { background: #1b1e24; color: #d7dae0; font-family: "Microsoft YaHei UI", sans-serif; margin: 24px; }
     h1 { font-size: 18px; color: #fff; margin: 0 0 16px; }
-    .row { margin: 12px 0; }
+    body {max-width: 620px; margin: 34px auto; padding:0 22px;}
+    section {padding:14px 18px; background:#20242e; border:1px solid #333a46; border-radius:12px; margin-bottom:18px;}
+    label {min-width:110px;}
+    .switch {display:block; width:auto;color:white; font-size:15px;font-weight:600;}
+    input[type=checkbox] {width:auto; accent-color:#3b82f6;}
+    input {max-width:95%;}
+    input:focus {outline: 1px solid #659afa;}
+    button:hover {filter: brightness(1.17);}
+    .hint {line-height:1.8;}
+    .row { margin: 12px 0; font-size:14px; }
     label { display: inline-block; width: 70px; color: #9aa3b2; }
     input { width: 360px; background: #23272f; color: #d7dae0; border: 1px solid #323844; border-radius: 6px; padding: 7px 8px; }
     button { background: #2a2f39; color: #d7dae0; border: 1px solid #333a46; border-radius: 6px; padding: 7px 14px; cursor: pointer; }
@@ -17,14 +26,24 @@
 </head>
 <body>
   <h1>AeroGet 扩展设置</h1>
+  <section>
   <div class="row">
     <label for="port">端口</label>
     <input id="port" type="number" min="1" max="65535" value="8998">
   </div>
   <div class="row">
     <label for="token">Token</label>
-    <input id="token" type="text" spellcheck="false" autocomplete="off" placeholder="从 AeroGet 的“浏览器扩展”对话框复制">
+    <input id="token" type="password" spellcheck="false" autocomplete="off" placeholder="从 AeroGet 的“浏览器扩展”对话框复制">
   </div>
+  </section>
+  <section>
+    <label class="switch"><input id="autoEnabled" type="checkbox"> 自动接管符合规则的下载</label>
+    <div class="row"><label for="autoTypes">文件扩展名</label><input id="autoTypes" placeholder="zip, 7z, pdf"></div>
+    <div class="row"><label for="autoMin">最小值 (MiB)</label><input id="autoMin" type="number" min="0" step="any"></div>
+    <div class="row"><label for="autoSites">仅限网站</label><input id="autoSites" placeholder="留空允许全部，示例 example.com"></div>
+    <div class="row"><label for="autoExclude">排除网站</label><input id="autoExclude" placeholder="private.example.com"></div>
+    <div class="hint">用逗号分隔，域名包含子域名。原始和最终下载地址都要符合规则，排除项优先。<br>大小未知、无痕窗口和未获确认的下载保留在 Edge。右键下载不受规则限制。</div>
+  </section>
   <div class="row">
     <button id="save" class="primary">保存</button>
     <button id="test">测试连接</button>
@@ -32,8 +51,9 @@
   <div id="status"></div>
   <div class="hint">
     先在 AeroGet 点“浏览器扩展”，复制 Token；AeroGet 关闭时扩展无法连接。<br>
-    扩展只访问 127.0.0.1，不会上传 Token 到外网。
+    提取链接只读取当前页的公开链接，端口和 Token 仅用于连接本机。
   </div>
+  <script src="rules.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

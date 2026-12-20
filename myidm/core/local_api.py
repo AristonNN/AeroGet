@@ -12,13 +12,13 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
-API_VERSION = "0.6.0-dev"
+API_VERSION = "0.7.0-dev"
 MAX_BODY = 16 * 1024
 
 
 def api_config_path() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home())
-    return Path(base) / "myidm-v06-dev" / "api.json"
+    return Path(base) / "myidm-v07-dev" / "api.json"
 
 
 def load_or_create_api_config() -> dict:
@@ -57,6 +57,21 @@ def load_or_create_api_config() -> dict:
         except Exception:  # noqa: BLE001
             pass
     return data
+
+
+def remember_port(config, port):
+    # Keep the first dynamic development port stable across restarts.
+    if config.get("port") == port:
+        return
+    p = api_config_path()
+    if not p.exists():
+        return
+    raw = json.loads(p.read_text("utf-8-sig"))
+    if raw.get("token") != config["token"]:
+        return
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps({**raw, "port": port}, indent=2), "utf-8")
+    os.replace(tmp, p)
 
 
 class _Server(ThreadingHTTPServer):
@@ -178,7 +193,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._check_token(origin):
             return
         path = urlsplit(self.path).path
-        if path != "/add":
+        if path not in ("/add", "/batch", "/handoff/prepare", "/handoff/discard", "/handoff/start"):
             self._send_json(404, {"ok": False, "error": "not found"}, origin)
             return
         try:
@@ -186,7 +201,7 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001
             self._send_json(400, {"ok": False, "error": "bad content-length"}, origin)
             return
-        if length < 0 or length > MAX_BODY:
+        if length < 0 or length > (1024 * 1024 if path == "/batch" else MAX_BODY):
             self._send_json(413, {"ok": False, "error": "request body too large"}, origin)
             return
         raw = self.rfile.read(length)
@@ -198,15 +213,38 @@ class _Handler(BaseHTTPRequestHandler):
         if not isinstance(payload, dict):
             self._send_json(400, {"ok": False, "error": "json object required"}, origin)
             return
-        url = payload.get("url")
-        if not isinstance(url, str):
-            self._send_json(400, {"ok": False, "error": "url required"}, origin)
-            return
-        url = url.strip()
-        if not (url.startswith("http://") or url.startswith("https://")):
-            self._send_json(400, {"ok": False, "error": "only http/https allowed"}, origin)
-            return
-        payload["url"] = url
+        payload.pop("_operation", None)
+        if path.startswith("/handoff/"):
+            payload = {
+                "_operation": path.rsplit("/", 1)[1],
+                "ticket": payload.get("ticket"),
+                "url": payload.get("url"),
+            }
+        elif path == "/batch":
+            urls = payload.get("urls")
+            if (
+                not isinstance(urls, list)
+                or not 1 <= len(urls) <= 1000
+                or not all(
+                    isinstance(v, str)
+                    and v.startswith(("http://", "https://"))
+                    and not any(c.isspace() for c in v)
+                    for v in urls
+                )
+            ):
+                self._send_json(400, {"ok": False, "error": "需要 1–1000 个 HTTP/HTTPS 链接"}, origin)
+                return
+            payload = {"_operation": "batch", "urls": urls}
+        else:
+            url = payload.get("url")
+            if not isinstance(url, str):
+                self._send_json(400, {"ok": False, "error": "url required"}, origin)
+                return
+            url = url.strip()
+            if not (url.startswith("http://") or url.startswith("https://")):
+                self._send_json(400, {"ok": False, "error": "only http/https allowed"}, origin)
+                return
+            payload["url"] = url
         page_url = payload.get("page_url")
         if page_url is not None and not isinstance(page_url, str):
             payload.pop("page_url", None)

@@ -1,4 +1,4 @@
-"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v0.6.0-dev）。"""
+"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v0.7.0-dev）。"""
 
 from __future__ import annotations
 
@@ -57,10 +57,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import batch, handoff
 from .core import proxy as routes
 from .core import recovery
 from .core.dl import RateLimiter, Task, safe_filename
-from .core.local_api import LocalApiServer, api_config_path, load_or_create_api_config
+from .core.local_api import (
+    LocalApiServer,
+    api_config_path,
+    load_or_create_api_config,
+    remember_port,
+)
 from .recovery_ui import RecoveryControls
 from .visuals import DARK, LIGHT, CellDelegate, Sparkline, glyph, style
 
@@ -95,6 +101,8 @@ def fmt_eta(seconds: float) -> str:
 
 def _category(name: str) -> str:
     ext = Path(name).suffix.lower()
+    if ext in {".jpg", ".jpeg", ".webp", ".png", ".bmp", ".gif", ".svg", ".avif"}:
+        return "图片"
     if ext in {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts"}:
         return "视频"
     if ext in {".mp3", ".flac", ".wav", ".aac", ".ogg", ".m4a", ".wma"}:
@@ -130,6 +138,7 @@ class Item:
     retry_at: float = 0
     resume_on_open: bool = False
     done_at_start: int = 0
+    ticket: str = ""
 
 
 class Bridge(QObject):
@@ -170,7 +179,7 @@ class Runner(QThread):
 class MainWindow(RecoveryControls, QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AeroGet · 下载管理器 v0.6.0-dev")
+        self.setWindowTitle("AeroGet · 下载管理器 v0.7.0-dev")
         self.setWindowIcon(QIcon(str(_ICON_PATH)))
         screen = self.screen().availableGeometry()
         self.setMinimumSize(920, 540)
@@ -210,6 +219,10 @@ class MainWindow(RecoveryControls, QMainWindow):
         )
         try:
             port = self.api_server.start()
+            try:
+                remember_port(self.api_config, port)
+            except (ValueError, OSError):
+                self._log("无法保存本地端口，下次启动请重新核对扩展设置")
             self.bridge.log.emit(f"AeroGet 本地接收服务已启动：127.0.0.1:{port}")
         except Exception as exc:  # noqa: BLE001
             self.api_server = None
@@ -333,7 +346,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         left.addSpacing(10)
         foot = QHBoxLayout()
         foot.setContentsMargins(11, 0, 10, 0)
-        foot.addWidget(self._label("v0.6.0-dev", "version"))
+        foot.addWidget(self._label("v0.7.0-dev", "version"))
         foot.addStretch()
         self.btn_theme = self._btn("", "sun", self.toggle_theme, tip="切换主题")
         foot.addWidget(self.btn_theme)
@@ -423,8 +436,16 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.link_action = self.e_url.addAction(QIcon(), QLineEdit.LeadingPosition)
         self.e_url.returnPressed.connect(self.do_add)
         self.btn_paste = self._btn(" 剪贴板", "clipboard", self.do_paste, "secondary", "从剪贴板添加并下载")
+        self.batch_dialog = None
+        self.btn_batch = self._btn(
+            " 批量下载",
+            "all",
+            lambda: self.open_batch(self.e_url.text()),
+            "secondary",
+            "粘贴多个链接并选择下载文件",
+        )
         self.btn_add = self._btn(" 添加下载", "add", self.do_add, "primary", "添加下载", "#FFFFFF")
-        for w in (self.e_url, self.btn_paste, self.btn_add):
+        for w in (self.e_url, self.btn_paste, self.btn_batch, self.btn_add):
             w.setFixedHeight(44)
             entry.addWidget(w, 1 if w is self.e_url else 0)
         body.addLayout(entry)
@@ -732,7 +753,12 @@ class MainWindow(RecoveryControls, QMainWindow):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
-        url = event.mimeData().text().splitlines()[0].strip()
+        text = event.mimeData().text()
+        if len(batch.LINK.findall(text)) > 1:
+            self.open_batch(text)
+            event.acceptProposedAction()
+            return
+        url = text.strip()
         if url.startswith(("http://", "https://")):
             self.e_url.setText(url)
             self.e_url.setFocus()
@@ -975,6 +1001,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                     limit_kb=int(rec.get("limit_kb", 0)),
                     status=status,
                     error=rec.get("error", ""),
+                    ticket=rec.get("ticket", ""),
                 )
                 self._restore_progress(item)
                 if interrupted and item.dest.exists() and not recovery.sidecars(item.dest)[0].exists():
@@ -1027,6 +1054,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 items.append(
                     {
                         "url": it.url,
+                        "ticket": it.ticket,
                         "dest": str(it.dest),
                         "conns": it.conns,
                         "proxy": it.proxy,
@@ -1166,11 +1194,69 @@ class MainWindow(RecoveryControls, QMainWindow):
     def do_paste(self) -> None:
         cb: QClipboard = QGuiApplication.clipboard()
         text = cb.text().strip()
-        if text.startswith("http"):
+        if len(batch.LINK.findall(text)) > 1:
+            self.open_batch(text)
+        elif text.startswith("http"):
             self.e_url.setText(text)
             self.do_add()
         else:
             QMessageBox.information(self, "提示", "剪贴板里没有 http 链接")
+
+    def open_batch(self, text="", from_page=False):
+        if self.batch_dialog is not None and self.batch_dialog.isVisible():
+            self.batch_dialog.raise_()
+            if from_page:
+                raise ValueError("请先完成当前批次")
+            return self.batch_dialog
+        dlg = batch.BatchDialog(self, text, _category, from_page)
+        self.batch_dialog = dlg
+        dlg.finished.connect(lambda: setattr(self, "batch_dialog", None))
+        if not from_page and text == self.e_url.text():
+            dlg.accepted.connect(self.e_url.clear)
+        dlg.finished.connect(dlg.deleteLater)
+        dlg.open()
+        return dlg
+
+    def _incoming(self, url, proxy):
+        name = batch.filename(url)
+        base = Path(self.e_dir.text().strip() or str(self.download_dir))
+        if self.cb_cat.isChecked():
+            base = base / _category(name)
+        return Item(
+            url=url,
+            dest=self._unique_for_items(base / name),
+            conns=self.sp_conns.value(),
+            proxy=proxy,
+            limit_kb=self.sp_task_limit.value(),
+        )
+
+    def _existing(self):
+        return {batch.key(it.url) for it in self.items if it.status not in ("完成", "已取消")}
+
+    def enqueue_batch(self, urls):
+        proxy = self.selected_proxy()
+        existing = self._existing()
+        before = len(self.items)
+        try:
+            for raw in urls:
+                url = batch.canonical(raw)
+                if url not in existing:
+                    self.items.append(self._incoming(url, proxy))
+                    existing.add(url)
+            added = len(self.items) - before
+            if added and not self._save_queue():
+                raise OSError("无法保存队列，本批没有启动")
+        except Exception:
+            del self.items[before:]
+            raise
+        if added:
+            self.table.setRowCount(len(self.items))
+            for i in range(before, len(self.items)):
+                self._refresh_row(i)
+            self.search.clear()
+            self.select_view(0)
+            self._schedule()
+        return added, len(urls) - added
 
     def _external_add(self, payload: dict) -> dict:
         """由本地 API 的后台线程调用；转到 Qt 主线程并等待结果。"""
@@ -1182,12 +1268,21 @@ class MainWindow(RecoveryControls, QMainWindow):
         if fut.done() or self._closing:
             return
         try:
+            if payload.get("_operation") in ("prepare", "start", "discard"):
+                fut.set_result(handoff.receive(self, payload, Item))
+                return
+            if payload.get("_operation") == "batch":
+                dlg = self.open_batch("\n".join(payload["urls"]), True)
+                fut.set_result({"ok": True, "status": "review", "count": len(dlg.urls)})
+                return
             url = str(payload.get("url") or "").strip()
             if not (url.startswith("http://") or url.startswith("https://")):
                 fut.set_result({"ok": False, "error": "only http/https allowed", "status_code": 400})
                 return
             for row, it in enumerate(self.items):
-                if it.url == url and it.status in recovery.ACTIVE + recovery.WAITING + ("排队", "已暂停"):
+                if batch.key(it.url) == batch.key(
+                    url
+                ) and it.status in recovery.ACTIVE + recovery.WAITING + ("排队", "已暂停"):
                     fut.set_result({"ok": True, "id": row + 1, "duplicate": True})
                     return
             name = safe_filename(unquote(urlsplit(url).path.rsplit("/", 1)[-1]) or "download.bin")
@@ -1215,13 +1310,15 @@ class MainWindow(RecoveryControls, QMainWindow):
                 status="排队",
             )
             self.items.append(item)
+            if not self._save_queue():
+                self.items.pop()
+                raise OSError("队列写入失败")
             self.table.insertRow(len(self.items) - 1)
             self._refresh_row(len(self.items) - 1)
             self._log(f"浏览器添加：{name}")
-            self._save_queue()
             self._schedule()
             fut.set_result({"ok": True, "id": len(self.items), "status": "queued"})
-        except routes.ConfigurationError as exc:
+        except ValueError as exc:
             fut.set_result({"ok": False, "error": str(exc), "status_code": 400})
         except Exception as exc:  # noqa: BLE001
             fut.set_result({"ok": False, "error": f"{type(exc).__name__}: {exc}", "status_code": 500})
@@ -1262,7 +1359,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 "1. 在 Edge 打开 edge://extensions，开启“开发人员模式”\n"
                 f"2. 点“加载已解压的扩展”，选择 {Path(__file__).resolve().parent / 'extension'} 文件夹\n"
                 "3. 打开扩展选项，填入上面的端口和 Token，点“测试连接”\n"
-                "4. 网页上右键链接、图片、视频或音频 → “用 AeroGet 下载”"
+                "4. 右键选择「用 AeroGet 下载」，或点击扩展提取当前页链接。\n5. 如需自动接管，请在扩展选项开启并设置规则。"
             )
         )
         layout.addStretch(1)
@@ -1273,6 +1370,9 @@ class MainWindow(RecoveryControls, QMainWindow):
 
     def do_add(self) -> None:
         url = self.e_url.text().strip()
+        if len(batch.LINK.findall(url)) > 1:
+            self.open_batch(url)
+            return
         try:
             valid = url.startswith(("http://", "https://")) and urlsplit(url).hostname
         except ValueError:
