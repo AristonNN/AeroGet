@@ -143,11 +143,11 @@ function create(v) {
     }
     option("返回公开画质","‹",event=>{if(event.isTrusted) showQualities(item);});
   }
-  async function showQualities(item,click) {
+  async function showQualities(item,click,wake=!!click) {
     const id=++generation;
-    if(!cache || cache.url!==item.url || cache.expires<Date.now()) {
-      cache={url:item.url,expires:Date.now()+30000,promise:chrome.runtime.sendMessage({
-        type:"aeroget-qualities",url:item.url,kind:item.kind
+    if(!cache || cache.url!==item.url || cache.expires<Date.now() || (wake && !cache.wake)) {
+      cache={url:item.url,wake,expires:Date.now()+30000,promise:chrome.runtime.sendMessage({
+        type:"aeroget-qualities",url:item.url,kind:item.kind,wake
       }).catch(()=>({text:"请检查桌面端连接。"}))};
     }
     heading("正在读取画质…");
@@ -158,7 +158,7 @@ function create(v) {
     if(!Array.isArray(choices)) {
       cache=null;
       heading(result?.text || "无法读取画质");
-      option("重新读取","↻",e=>{if(e.isTrusted) showQualities(item);});
+      option(result?.offline?"启动并读取画质":"重新读取","↻",e=>{if(e.isTrusted) showQualities(item,null,true);});
       option("在桌面端解析","›",e=>send(e,item));
     } else if(choices.length<2) {
       if(click && !account) return send(click,item,choices[0]);

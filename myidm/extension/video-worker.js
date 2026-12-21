@@ -1,23 +1,19 @@
 (() => {
 "use strict";
 const CAP = "media-response-v2";
-async function connection(){
+async function connection(allowWake){
   const cfg = await getConfig();
   if (!cfg.verified || !Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535 || !cfg.token)
     return {text:"请先使用1.2.0 桌面端的端口与 Token 配对；没有提交下载。"};
   try {
     const endpoint = "http://127.0.0.1:" + cfg.port;
     const hdr = {"X-AeroGet-Token":cfg.token};
-    const ping = await fetch(endpoint+"/ping",{headers:hdr,redirect:"error",credentials:"omit",cache:"no-store",signal:AbortSignal.timeout(2500)});
-    const data = await ping.json().catch(()=>null);
-    if (ping.status === 401 || ping.status === 403) return {text:"配对凭据不匹配。请核对当前桌面端；没有提交下载。"};
-    if (!ping.ok || data?.ok !== true || data.name !== "AeroGet" || Number(data.port) !== cfg.port)
-      return {text:"该端口没有返回有效的 AeroGet 服务；没有提交下载。"};
+    const data = await ensureDesktop(cfg,allowWake);
     if (data.version!=="1.2.0" || !Array.isArray(data.capabilities) || !data.capabilities.includes(CAP))
       return {text:"请配对 AeroGet 1.2.0 视频版。"};
     return {ready:true,endpoint,hdr,qualityMenu:data.capabilities.includes("quality-menu-v1"),
       biliSelection:data.capabilities.includes("bili-selection-v1")};
-  } catch { return {text:"未连接到 AeroGet；没有提交下载。"}; }
+  } catch (err) { return {text:err.message, offline:!allowWake}; }
 }
 function validSource(value,kind) {
   return typeof value==="string" && (["mp4","m3u8","mpd","bili"].includes(kind) || (ordinaryMedia(kind) && mediaKind(value)===kind)) && publicSource(value,undefined,kind)===value;
@@ -31,9 +27,9 @@ async function handle(message){
   if (message.type === "aeroget-hls-submit" &&
       (!/^[a-f0-9]{32}$/.test(message.request_id) || !validSource(message.url,message.kind)))
     return {text:"未识别出完整的 MP4、HLS 或 DASH 地址。"};
-  const conn = await connection();
+  const conn = await connection(message.type==="aeroget-hls-submit" || (probe && message.wake===true));
   if (!conn.ready || message.type === "aeroget-hls-capability")
-    return {ready:conn.ready===true,text:conn.text};
+    return {ready:conn.ready===true,text:conn.text,offline:conn.offline};
   if((probe || message.quality) && !conn.qualityMenu) return {text:"请重启更新后的 AeroGet 桌面端。"};
   if(message.selection && !conn.biliSelection) return {text:"请重启 AeroGet，再选择登录画质。"};
   try {

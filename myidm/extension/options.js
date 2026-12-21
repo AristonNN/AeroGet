@@ -6,6 +6,9 @@ function formEdited(){status("输入已变化，尚未验证。点「验证并�
 async function load(){
   const stored=await chrome.storage.local.get({...PAIR_DEFAULTS,...AUTO_DEFAULTS,playerFloatEnabled:true});
   byId("autoEnabled").checked=stored.autoEnabled===true;
+  byId("autoAll").checked=stored.autoAll===true;
+  byId("autoWake").checked=stored.autoWake!==false;
+  syncMode();
   byId("playerFloatEnabled").checked=stored.playerFloatEnabled!==false;
   for(const key of ["autoTypes","autoMin","autoSites","autoExclude"])byId(key).value=stored[key];
   countTypes();
@@ -42,7 +45,7 @@ async function verify(save){
 }
 async function saveRules(){
   try{
-    const cfg={autoEnabled:byId("autoEnabled").checked};
+    const cfg={autoEnabled:byId("autoEnabled").checked,autoAll:byId("autoAll").checked};
     for(const key of ["autoTypes","autoSites","autoExclude"])cfg[key]=byId(key).value.trim();
     cfg.autoMin=byId("autoMin").valueAsNumber;
     if(cfg.autoEnabled || cfg.autoTypes)compileRules(cfg);
@@ -56,6 +59,16 @@ $test.addEventListener("click",()=>verify(false));
 $port.addEventListener("input",formEdited);
 $token.addEventListener("input",formEdited);
 byId("saveRules").addEventListener("click",saveRules);
+function syncMode(){
+  const all=byId("autoAll").checked;
+  byId("autoTypes").disabled=byId("restoreTypes").disabled=all;
+}
+byId("autoAll").onchange=syncMode;
+byId("autoWake").onchange=async event=>{
+  const autoWake=event.target.checked;
+  await chrome.storage.local.set({autoWake});
+  status(autoWake?"已开启下载时自动唤醒。":"已关闭自动唤醒。");
+};
 byId("playerFloatEnabled").addEventListener("change",async event=>{
   const enabled=event.target.checked;
   await chrome.storage.local.set({playerFloatEnabled:enabled});

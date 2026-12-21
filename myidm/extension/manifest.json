@@ -9,6 +9,7 @@
     "activeTab",
     "scripting",
     "downloads",
+    "nativeMessaging",
     "alarms",
     "webRequest"
   ],

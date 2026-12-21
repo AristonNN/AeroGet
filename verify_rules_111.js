@@ -25,6 +25,15 @@ assert.throws(()=>ctx.compileRules({...ctx.defaults,autoTypes:"*"}));
 assert.ok(!matches("R01",{},ctx.compileRules({...ctx.defaults,autoTypes:"R1*"})));
 assert.ok(!matches("PDF",{},ctx.compileRules({...ctx.defaults,autoMin:10})));
 assert.ok(!matches("ZIP",{},ctx.compileRules({...ctx.defaults,autoExclude:"example.test"})));
+const all=ctx.compileRules({...ctx.defaults,autoTypes:"",autoAll:true});
+assert.ok(matches("xyz",{},all));
+assert.ok(matches("txt",{filename:"README",url:"https://example.test/get"},all));
+for (const item of [{incognito:true},{danger:"uncommon"},{totalBytes:-1},{byExtensionId:"other"},
+    {state:"complete"},{paused:true},{filename:"playlist.m3u8"},{url:"blob:https://example.test/blob"},
+    {url:"https://example.test/x?access_token=private"},{url:"https://user:pwd@example.test/"}])
+  assert.ok(!matches("xyz",item,all));
+assert.ok(!matches("xyz",{finalUrl:"https://cdn.test/get"},ctx.compileRules({...ctx.defaults,autoAll:true,autoExclude:"cdn.test"})));
+assert.ok(!matches("xyz",{},ctx.compileRules({...ctx.defaults,autoAll:true,autoMin:1})));
 assert.equal(ctx.publicSource("https://example.test/abc?design=1&signature=fixture",undefined,"mp4"),"https://example.test/abc?design=1&signature=fixture");
 assert.equal(ctx.publicSource("https://example.test/a.mp4?auth=test"),null);
 assert.equal(ctx.publicSource("https://example.test/a.m4s",undefined,"mp4"),null);

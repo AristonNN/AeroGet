@@ -57,6 +57,12 @@ async function handleContextDownload(info) {
     return;
   }
   const source = info.linkUrl ? "link" : (info.mediaType || "media");
+  try { await ensureDesktop({port,token,verified}); }
+  catch(err) {
+    showBadge("!", "#dc2626", 5000);
+    chrome.action.setTitle({title:"AeroGet："+err.message});
+    return;
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
@@ -105,7 +111,7 @@ chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
     cfg=>reply({enabled:cfg.playerFloatEnabled!==false}),()=>reply({enabled:false}));
   return true;
 });
-importScripts("public-source.js","media-responses.js","rules.js","handoff.js","video-worker.js");
+importScripts("public-source.js","media-responses.js","wake.js","rules.js","handoff.js","video-worker.js");
 
 chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
   if (msg?.type!=="aeroget-edge-preview" || sender.id!==chrome.runtime.id ||

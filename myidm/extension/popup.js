@@ -9,10 +9,27 @@ async function getConfig() {
 
 async function refresh() {
   const cfg = await getConfig();
-  const {autoEnabled} = await chrome.storage.local.get({autoEnabled:false});
+  const {autoEnabled,autoAll,autoWake} = await chrome.storage.local.get({autoEnabled:false,autoAll:false,autoWake:true});
   if (!cfg.port || !cfg.token) { $state.textContent = NO_PAIRING; return; }
-  $state.textContent = "端口 " + cfg.port + " · " + (cfg.verified ? "上次配对已验证，可重新测试" : "端口和 Token 已填写，尚未验证") + "\n自动接管" + (autoEnabled && cfg.verified ? "开启" : "关闭") + "。" + (cfg.verified ? "" : "到「设置」核对桌面端口并验证。");
+  $state.textContent = "端口 " + cfg.port + " · " + (cfg.verified ? "已配对" : "请到设置验证配对") + "\n" +
+    (autoEnabled && cfg.verified ? (autoAll?"全类型接管":"按扩展名接管") : "自动接管关闭") +
+    " · 自动唤醒" + (autoWake?"开启":"关闭");
+  document.getElementById("full").hidden=!cfg.verified || (autoEnabled && autoAll && autoWake);
+  const {lastHandoff}=await chrome.storage.session.get("lastHandoff");
+  showHandoff(lastHandoff);
 }
+
+function showHandoff(text) {
+  document.getElementById("handoffStatus").textContent=text?"最近交接 · "+text:"";
+}
+chrome.storage.onChanged.addListener((changes,area)=>{
+  if (area==="session" && changes.lastHandoff) showHandoff(changes.lastHandoff.newValue);
+});
+
+document.getElementById("full").onclick=async ()=>{
+  await chrome.storage.local.set({autoEnabled:true,autoAll:true,autoWake:true});
+  await refresh();
+};
 
 async function test() {
   const cfg = await getConfig();
@@ -56,6 +73,8 @@ async function extractPage() {
     const [{result: urls}] = await chrome.scripting.executeScript({target: {tabId: tab.id}, func: pageLinks});
     if (!urls.length) throw new Error("本页没有可用的下载链接");
     if (urls.length > 1000) throw new Error("本页超过 1000 个链接，请分批复制");
+    const ready=await chrome.runtime.sendMessage({type:"aeroget-wake"});
+    if(!ready?.ok) throw new Error(ready?.text || "无法启动 AeroGet");
     const response = await fetch("http://127.0.0.1:" + cfg.port + "/batch", {
       method: "POST", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8000),
       headers: {"Content-Type": "application/json", "X-AeroGet-Token": cfg.token},

@@ -47,16 +47,20 @@
     <button id="test">仅测试连接</button>
   </div>
   <div id="status" role="status"></div>
+    <p><label class="switch"><input id="autoWake" type="checkbox"> 下载时自动唤醒 AeroGet</label></p>
+    <div class="hint">需要本机唤醒组件。右键下载、批量提取、点击视频下载和符合规则的普通下载均可启动桌面端。浏览和悬停不会启动。</div>
   </section>
   <section>
     <label class="switch"><input id="autoEnabled" type="checkbox"> 自动接管符合规则的下载</label>
+    <p><label class="switch"><input id="autoAll" type="checkbox"> 全类型接管，包含无后缀文件</label></p>
+    <div class="hint">全类型模式跳过扩展名列表，仍遵守网站、大小和安全限制。关闭后恢复下方自定义列表。</div>
     <div class="row"><label for="autoTypes">文件扩展名</label><textarea id="autoTypes" rows="6" spellcheck="false" aria-label="接管文件类型"></textarea></div>
     <div class="row"><button type="button" id="restoreTypes">填入全部 119 条规则</button> <span id="typeCount"></span>
     <div class="hint">R0* 和 R1* 匹配数字分卷，包含 .r00 至 .r19。大小设为 0 可接收小文件。修改后请保存规则。</div></div>
     <div class="row"><label for="autoMin">最小值 (MiB)</label><input id="autoMin" type="number" min="0" step="any"></div>
     <div class="row"><label for="autoSites">仅限网站</label><input id="autoSites" placeholder="留空允许全部，示例 example.com"></div>
     <div class="row"><label for="autoExclude">排除网站</label><input id="autoExclude" placeholder="private.example.com"></div>
-    <div class="hint">用逗号分隔，域名包含子域名。原始和最终下载地址都要符合规则，排除项优先。<br>大小未知、无痕窗口和未获确认的下载保留在 Edge。右键下载不受规则限制。</div>
+    <div class="hint">用逗号分隔，域名包含子域名。原始和最终下载地址都要符合规则，排除项优先。<br>大小未知、无痕窗口、风险文件、浏览器内部链接和无法校验的下载保留在 Edge。右键下载不受规则限制。</div>
   </section>
   <button id="saveRules">保存普通下载规则</button>
   <div id="ruleStatus" role="status"></div>
