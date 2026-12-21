@@ -65,7 +65,7 @@ def fixture(root, exe):
             timeout=25,
         )
 
-    for height in [90, 180]:
+    for height in ([90, 180, 1080] if "--edge" in sys.argv else [90, 180]):
         run(
             "-f",
             "lavfi",
@@ -118,7 +118,7 @@ def fixture(root, exe):
         "fragmented.mpd",
     )
     (root / "two.html").write_text(
-        '<video width="420" muted autoplay loop src="/opaque?v=4"></video><br><video width="390" muted autoplay loop src="/movie90.mp4"></video>',
+        '<video style="margin-top:64px" width="420" muted autoplay loop src="/opaque?v=4"></video><br><video width="390" muted autoplay loop src="/movie90.mp4"></video>',
         "ascii",
     )
     (root / "only-blob.html").write_text(
@@ -134,8 +134,18 @@ def fixture(root, exe):
         "ascii",
     )
     (root / "frame.html").write_text(
-        '<video controls muted autoplay loop width="560" src="/movie180.mp4?v=4"></video>', "ascii"
+        '<video style="margin-top:64px" controls muted autoplay loop width="560" src="/movie180.mp4?v=4"></video>', "ascii"
     )
+    (root / "variants.html").write_text(
+        '<video width="520" autoplay muted loop><source src="/alt180.mp4" size="180">'
+        '<source src="/alt90.mp4" label="90p"></video>', "ascii")
+    for h in (90, 180):
+        (root / f"alt{h}.mp4").write_bytes((root / f"movie{h}.mp4").read_bytes())
+    for ext, attr in (("mpd", "dash"), ("m3u8", "hls")):
+        (root / f"hover.{ext}").write_bytes((root / f"main.{ext}").read_bytes())
+        (root / f"{ext}.html").write_text(
+            f'<video width="520" autoplay muted loop data-{attr}-src="/hover.{ext}"></video>'
+            '<script>fetch("/movie180.mp4").then(r=>r.blob()).then(b=>document.querySelector("video").src=URL.createObjectURL(b))</script>', "ascii")
 
 
 def inspect(exe, path, height):
@@ -345,8 +355,8 @@ def edge(root, web, source, exe, digest):
                     r = el.bounding_box()
                     b = trigger.bounding_box()
                     assert (
-                        abs((r["x"] + r["width"]) - (b["x"] + b["width"]) - 8) < 3
-                        and abs(b["y"] - r["y"] - 8) < 3
+                        abs((r["x"] + r["width"]) - (b["x"] + b["width"])) < 2
+                        and abs(b["y"] + b["height"] + 5 - r["y"]) < 2
                     ), (r, b)
 
                 check_position(frame.locator("video"), trigger)
@@ -378,8 +388,8 @@ def edge(root, web, source, exe, digest):
                 print("PASS popup MP4 + HLS + DASH, token source excluded", flush=True)
                 popup.locator("#sources li").filter(has_text="main.mpd").get_by_role("button").click()
                 popup.get_by_text("已接单", exact=False).first.wait_for()
-                inspect(exe, await_result("main.mp4"), 180)
-                print("PASS Edge -> auto DASH 180p -> MP4 with AAC", flush=True)
+                inspect(exe, await_result("main.mp4"), 90)
+                print("PASS Edge popup -> desktop quality selector -> DASH 90p with AAC", flush=True)
                 page.bring_to_front()
                 page.goto(source + "/two.html")
                 mounts = page.locator('aside[aria-label="AeroGet 播放器下载"]:visible')
@@ -395,6 +405,8 @@ def edge(root, web, source, exe, digest):
                 )
                 page.goto(source + "/only-blob.html")
                 mounts.first.wait_for()
+                video=page.locator("video").bounding_box()
+                assert mounts.first.bounding_box()["x"] >= video["x"]+video["width"]
                 mounts.first.click()
                 page.wait_for_timeout(250)
                 assert not (dest / "movie90.mp4").exists()
@@ -403,6 +415,23 @@ def edge(root, web, source, exe, digest):
                 page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] - 23)
                 assert await_result("movie90.mp4").read_bytes() == (web / "movie90.mp4").read_bytes()
                 print("PASS Blob player, explicit candidate selection", flush=True)
+                def hover_low(target, offset=22, height=90):
+                    page.mouse.move(1,1)
+                    mounts.first.hover()
+                    page.wait_for_function("document.querySelector('aside:not([hidden])').getBoundingClientRect().height>122")
+                    page.mouse.move(1,1)
+                    page.wait_for_function("document.querySelector('aside:not([hidden])').getBoundingClientRect().height<60")
+                    assert not (dest/target).exists()
+                    mounts.first.hover()
+                    page.wait_for_function("document.querySelector('aside:not([hidden])').getBoundingClientRect().height>122")
+                    box=mounts.first.bounding_box()
+                    page.mouse.click(box["x"]+box["width"]/2,box["y"]+box["height"]-offset)
+                    inspect(exe,await_result(target),height)
+                for fixture_name, target in (("variants","alt90.mp4"),("m3u8","hover.mp4"),("mpd","hover (1).mp4")):
+                    page.goto(source + "/" + fixture_name + ".html")
+                    mounts.first.wait_for()
+                    hover_low(target)
+                    print("PASS hover -> lower resolution",fixture_name,flush=True)
                 page.goto(source + "/resources.html")
                 page.wait_for_timeout(550)
                 popup.evaluate('document.getElementById("rescan").click()')
@@ -456,22 +485,96 @@ def edge(root, web, source, exe, digest):
                 def mock_bili(route):
                     if route.request.url.startswith(fakepage):
                         route.fulfill(content_type="text/html",body=(
-                            '<div id="bilibili-player"><video src="/fixture.mp4" width="400" autoplay muted loop></video></div>'))
+                            '<div id="bilibili-player" style="padding-top:92px"><video src="/fixture.mp4" width="580" autoplay muted loop></video></div>'))
                     else:
                         route.fulfill(status=200,content_type="video/mp4",body=(web/"movie90.mp4").read_bytes())
-                async def fake_resolve(url,base):
+                account_hits = []
+                def account_api(route):
+                    account_hits.append(route.request.url.split("?")[0])
+                    if "/x/web-interface/view?" in route.request.url:
+                        time.sleep(.55)  # Allow the old hover dismissal timer to fire during loading.
+                        data = dict(bvid="BV1Fb4111732",pages=[{},dict(page=2,cid=321,duration=3)])
+                    else:
+                        data = dict(timelength=3000,accept_quality=[116,80,64],dash=dict(
+                            video=[dict(height=1080,bandwidth=2000000,codecs="avc1.640028",
+                                        baseUrl="https://invalid.example.test/ignored",
+                                        backupUrl=["https://example.bilivideo.com/video.m4s"])],
+                            audio=[dict(codecs="mp4a.40.2",baseUrl="https://example.bilivideo.com/audio.m4s")]))
+                    route.fulfill(json=dict(code=0,data=data),headers={
+                        "Access-Control-Allow-Origin":"https://www.bilibili.com","Access-Control-Allow-Credentials":"true"})
+                async def fake_resolve(url,base,selection=None):
                     assert url==fakepage
                     route=_CheckedRoute(base,source)
                     route.page=fakepage
-                    return route,([Track("90p",(source+"/v90.mp4",),500000,90)],
+                    if selection:
+                        assert selection.video.height==1080 and selection.cid==321
+                        assert selection.video.urls==("https://example.bilivideo.com/video.m4s",)
+                        return route,([Track(selection.video.label,(source+"/v1080.mp4",),2000000,1080)],
+                                      Track("AAC",(source+"/a.m4a",),50000,0),3)
+                    return route,([Track("180p",(source+"/v180.mp4",),800000,180),
+                                   Track("90p",(source+"/v90.mp4",),500000,90)],
                                   Track("AAC",(source+"/a.m4a",),50000,0),3)
                 with patch.object(bilibili,"resolve",fake_resolve):
                     page.route("https://www.bilibili.com/**",mock_bili)
+                    page.route("https://api.bilibili.com/**",account_api)
+                    page.set_viewport_size({"width":700,"height":620})
                     page.goto(fakepage+"&spm_id_from=tracking")
                     mounts.first.wait_for()
-                    mounts.first.click()
-                    inspect(exe,await_result("BV1Fb4111732-P2.mp4"),90)
+                    check_position(page.locator("video"),mounts.first)
+                    hover_low("BV1Fb4111732-P2.mp4",57)
+                    assert not account_hits
                     print("PASS Bilibili P2 Edge click -> main queue -> merged local audio/video",flush=True)
+                    page.mouse.move(1,1)
+                    page.reload()
+                    def login_menu():
+                        mounts.first.hover()
+                        page.wait_for_function("document.querySelector('aside:not([hidden])').getBoundingClientRect().height>160")
+                        box=mounts.first.bounding_box()
+                        page.mouse.click(box["x"]+box["width"]/2, box["y"]+box["height"]-23)
+                        page.mouse.move(2,2)
+                        page.wait_for_function("()=>{const h=document.querySelector('aside:not([hidden])').getBoundingClientRect().height;return h>122 && h<160}")
+                        page.wait_for_timeout(650)
+                        box=mounts.first.bounding_box()
+                        assert 122 < box["height"] < 160, box
+                        return box
+                    login_menu()
+                    page.keyboard.press("Escape")
+                    assert mounts.first.bounding_box()["height"]<60
+                    login_menu()
+                    page.mouse.click(2,2)
+                    assert mounts.first.bounding_box()["height"]<60
+                    # No external space (e.g. theatre mode). The trigger must remain clickable.
+                    page.set_viewport_size({"width":600,"height":620})
+                    page.locator("#bilibili-player").evaluate("el=>el.style.paddingTop='0'")
+                    page.wait_for_function("document.querySelector('aside').getBoundingClientRect().top<35")
+                    video=page.locator("video").bounding_box()
+                    trigger=mounts.first.bounding_box()
+                    assert video["x"] < trigger["x"] and trigger["x"]+trigger["width"] <= video["x"]+video["width"]
+                    page.locator("#bilibili-player").evaluate("el=>el.style.paddingTop='92px'")
+                    page.set_viewport_size({"width":1080,"height":620})
+                    page.wait_for_timeout(150)
+                    check_position(page.locator("video"),mounts.first)
+                    closed=mounts.first.bounding_box()
+                    mounts.first.hover()
+                    page.wait_for_function("document.querySelector('aside:not([hidden])').getBoundingClientRect().height>126")
+                    box=mounts.first.bounding_box()
+                    assert box["width"] > closed["width"]+240 and box["x"]==closed["x"]
+                    page.mouse.move(closed["x"]+closed["width"]+2,closed["y"]+14)
+                    page.wait_for_timeout(380)
+                    assert mounts.first.bounding_box()["width"]==box["width"]
+                    x=box["x"]+box["width"]-120
+                    page.mouse.click(x,box["y"]+box["height"]-23)
+                    page.mouse.move(2,2)
+                    page.wait_for_function("()=>{const h=document.querySelector('aside:not([hidden])').getBoundingClientRect().height;return h>90 && h<126}")
+                    page.wait_for_timeout(650)
+                    box=mounts.first.bounding_box()
+                    assert 90 < box["height"] < 126 and box["x"]==closed["x"]
+                    assert len(account_hits)==6
+                    print("PASS delayed login menu stays open, Escape/outside dismiss, wide layout outside player",flush=True)
+                    page.mouse.click(x,box["y"]+box["height"]-58)
+                    inspect(exe,await_result("BV1Fb4111732-P2 (1).mp4"),1080)
+                    assert "example.bilivideo.com" not in win._queue_file().read_text("utf8")
+                    print("PASS opt-in Edge 1080p + AAC, no track URLs saved",flush=True)
                 opts.bring_to_front()
                 opts.uncheck("#playerFloatEnabled")
                 page.bring_to_front()
@@ -486,14 +589,22 @@ def edge(root, web, source, exe, digest):
         with ThreadPoolExecutor(1) as pool:
             job = pool.submit(drive)
             shown = set()
+            selected = False
             while not job.done():
                 app.processEvents()
+                dialog = win.quality_picker.dialog
+                if dialog and dialog.isVisible() and not selected:
+                    assert dialog.options.count()==2 and dialog.options.itemText(1).startswith("90p")
+                    dialog.options.setCurrentIndex(1)
+                    dialog.download.click()
+                    selected = True
                 for it in win.items:
                     if it.error and it.error not in shown:
                         shown.add(it.error)
                         print("desktop",it.error,flush=True)
                 time.sleep(0.01)
             job.result()
+            assert selected and not win.quality_picker.pending
     finally:
         win.close()
         app.processEvents()

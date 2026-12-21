@@ -51,6 +51,13 @@
     reset();
     return [...resources.values()].reverse().filter(r=>r.status<400 && performance.now()-r.at<90000);
   }
+  function sourceHeight(s) {
+    for (const key of ["size","data-height","height","res","label","data-quality","data-res"]) {
+      const value=s.getAttribute(key)?.trim().match(/^(?:\d{2,5}x)?([1-9]\d{1,4})p?$/i);
+      if (value) return Number(value[1]);
+    }
+    return 0;
+  }
   function scan() {
     const videos=[...document.querySelectorAll("video")];
     reset();
@@ -60,7 +67,7 @@
     const found=new Map();
     const page=window===top && biliPage(location.href);
     if (page && !hasProtected && !videos.some(v=>v.controlsList?.contains("nodownload")))
-      found.set(page,{url:page,kind:"bili",source:"当前分 P · 自动选择公开画质",height:0});
+      found.set(page,{url:page,kind:"bili",source:"当前分 P · 可选公开画质",height:0});
     let restricted=false, blob=false;
     function add(raw,source,height=0) {
       if (!raw || found.size>=32) return;
@@ -78,7 +85,7 @@
       add(v.getAttribute("src"),"播放器");
       add(v.getAttribute("data-hls-src"),"HLS");
       add(v.getAttribute("data-dash-src"),"DASH");
-      for (const s of v.querySelectorAll("source[src]")) add(s.src,"备用源");
+      for (const s of v.querySelectorAll("source[src]")) add(s.src,"备用源",sourceHeight(s));
     }
     if (!hasProtected) {
       for (const r of [...resources.values()].reverse()) {
@@ -96,7 +103,7 @@
       videos.length?"暂未发现支持的 MP4、HLS 或 DASH。":"请先播放视频，再刷新列表。";
     return {items:[...found.values()],reason};
   }
-  globalThis.aeroMedia={toggle,scan,candidate,nearby,protected:protectedPlayer};
+  globalThis.aeroMedia={toggle,scan,candidate,nearby,sourceHeight,protected:protectedPlayer};
   chrome.runtime.onMessage.addListener((msg,sender)=>{
     if (sender.id!==chrome.runtime.id) return;
     if (msg.type==="aeroget-response" && enabled && !sender.tab) {
