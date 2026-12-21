@@ -26,6 +26,85 @@ class HandoffTests(Desktop):
         self.assertEqual(self.request("start")[0], 400)
         self.assertFalse(self.win.items)
 
+    def test_handoff_live_progress_and_promotion(self):
+        import asyncio
+        import threading
+        from PySide6.QtCore import Qt
+        from .handoff import Task
+
+        win = self.win
+        win.select_view(1)
+        release = threading.Event()
+        run = Task.run
+
+        async def half(task):
+            task.phase("下载中")
+            task.done_bytes = task.expected["size"] // 2
+            task.progress(task.done_bytes, task.expected["size"], 2048)
+            while not release.is_set():
+                await asyncio.sleep(.01)
+            return await run(task)
+
+        self.assertEqual(self.request("prepare")[0], 200)
+        with patch.object(Task, "run", half):
+            self.assertEqual(self.request("stage")[1]["status"], "staging")
+            self.wait(lambda: win.table.item(0, 3).text() == "2.0 KB/s", limit=4)
+            cell = win.table.item(0, 0)
+            self.assertEqual(cell.text(), "file-0.zip")
+            self.assertEqual(win.table.item(0, 5).text(), "下载中")
+            self.assertAlmostEqual(win.table.item(0, 2).data(Qt.UserRole), .5, places=3)
+            self.assertNotEqual(win.table.item(0, 4).text(), "—")
+            self.assertEqual(win.badges[1].text(), "1")
+            self.assertEqual(win.tasks_label.text(), "1")
+            self.assertFalse(win.empty.isVisible())
+            win.table.selectRow(0)
+            self.assertTrue(win.btn_detail.isEnabled())
+            for button in (win.btn_cancel, win.btn_remove, win.btn_more, win.btn_resume, win.btn_pause):
+                self.assertFalse(button.isEnabled())
+            win.do_cancel_selected()
+            win.do_remove()
+            self.assertFalse(win.items)
+            self.assertEqual(win.table.rowCount(), 1)
+            self.assertEqual(win.enqueue_batch([self.urls[0]]), (0, 1))
+            self.assertTrue(win._save_queue())
+            self.assertFalse(recovery.read_record(win._queue_file(), "items")[0]["items"])
+            release.set()
+            self.stage()
+        self.assertEqual(win.table.item(0, 5).text(), "校验中")
+        self.assertEqual(self.request("start")[0], 200)
+        self.assertFalse(win.edge_rows)
+        self.assertEqual(win.table.rowCount(), 1)
+        self.assertIs(win.table.item(0, 0), cell)
+        self.assertTrue(win.table.isRowHidden(0))
+        win.select_view(4)
+        self.assertFalse(win.table.isRowHidden(0))
+        self.assertEqual(win.table.item(0, 5).text(), "完成")
+        self.assertEqual(win.items[0].dest.read_bytes(), contents("/file-0.zip"))
+
+    def test_parallel_handoff_filter_batch_commit_out_of_order_and_discard(self):
+        win = self.win
+        for uid, i in [("a", 0), ("b", 2)]:
+            self.assertEqual(self.request("prepare", uid, i)[0], 200)
+            self.stage(uid)
+        self.assertEqual(win.table.rowCount(), 2)
+        win.search.setText("file-2")
+        self.assertTrue(win.table.isRowHidden(0))
+        self.assertFalse(win.table.isRowHidden(1))
+        win.search.clear()
+        win.task_sort.setCurrentIndex(win.task_sort.findData("name-desc"))
+        win._apply_visual_order()
+        self.assertEqual(win.table.verticalHeader().logicalIndex(0), 1)
+        with patch.object(win, "_schedule"):
+            self.assertEqual(win.enqueue_batch([self.urls[4]]), (1, 0))
+            self.assertEqual(self.request("start", "b", 2)[0], 200)
+            self.assertEqual([win.table.item(i, 0).text() for i in range(3)],
+                             ["file-4.zip", "file-2.zip", "file-0.zip"])
+            self.assertEqual(self.request("discard")[0], 200)
+            self.assertEqual(win.table.rowCount(), 2)
+            self.assertEqual(len(win.items), 2)
+            self.assertFalse(win.edge_rows)
+            self.assertEqual(win.items[1].dest.read_bytes(), contents("/file-2.zip"))
+
     def test_commit_survives_restart_with_pinned_proxy(self):
         import threading
         from http.server import ThreadingHTTPServer

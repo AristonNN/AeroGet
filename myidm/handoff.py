@@ -22,7 +22,9 @@ from .core import net, recovery
 from .core import proxy as routes
 from .core.dl import RateLimiter, Task, safe_filename
 
-PREFLIGHT_TIMEOUT = 2.2
+# Allow a cold CDN connection and its range probe to finish before releasing Edge.
+# The extension's prepare timeout includes extra time for the local response.
+PREFLIGHT_TIMEOUT = 15.0
 REPLY_GRACE = 0.25
 # Slots are process-wide and are not recycled until the actual worker has stopped.
 # In particular, an OS resolver that will not cancel cannot create an unbounded backlog.
@@ -205,9 +207,35 @@ class PrepareGate:
         self.active = {}
         self.revoked = {}
         self.jobs = {}
+        self.ready_at = {}
+        self.preview = {}
+
+    def dispatch(self):
+        # Pending browser tasks keep receiving status polls without consuming
+        # a transfer slot. Start them in admission order as slots become free.
+        if self.win._closing:
+            return
+        free = min(_MAX_PREFLIGHTS, self.win.sp_tasks.value()) - self.running_count()
+        for job in self.jobs.values():
+            if free <= 0:
+                break
+            if job.future is None and not job.stopped:
+                job.phase = "准备"
+                job.future = self.win.runner.submit(job.run())
+                free -= 1
+
+    def running_count(self):
+        return sum(j.future is not None and not j.future.done() for j in self.jobs.values())
+
+    def drop_preview(self, ticket):
+        if self.preview.pop(ticket, None) is not None:
+            self.win._finish_edge(ticket)
 
     def tick(self):
         now = time.monotonic()
+        for ticket, deadline in list(self.preview.items()):
+            if now >= deadline:
+                self.drop_preview(ticket)
         for ticket, job in list(self.jobs.items()):
             if now - job.heartbeat > 25:
                 self.abort(ticket)
@@ -215,18 +243,37 @@ class PrepareGate:
                     _pending_path(self.win, ticket).unlink(missing_ok=True)
                 except OSError:
                     pass
-        self.win.statusBar().setVisible(bool(self.jobs))
-        self.win.edge_progress.setVisible(bool(self.jobs))
-        if self.jobs:
-            job = next(iter(self.jobs.values()))
-            count = job.task.done_bytes if job.task else 0
-            percent = min(100, 100 * count / job.row["expected"]["size"])
-            self.win.edge_progress.setText(
-                f"Edge 暂停中 · 正在下载并校验 {job.row['expected']['name']}  {percent:.1f}%   共 {len(self.jobs)} 项"
-            )
+        # A lost browser acknowledgement must not leave a permanent active row.
+        # Keep its verified file and receipt for a later idempotent start.
+        for ticket, since in list(self.ready_at.items()):
+            if now - since > 120:
+                self.ready_at.pop(ticket)
+                self.win._finish_edge(ticket)
+        self.dispatch()
+        for i, item in enumerate(self.win.edge_rows, len(self.win.items)):
+            job = self.jobs.get(item.ticket)
+            if job:
+                task = job.task
+                item.task = task
+                item.done = min(item.total, task.done_bytes if task else 0)
+                item.status = "校验中" if job.future is not None and job.future.done() else job.phase
+                item.speed = job.speed if item.status == "下载中" else 0.0
+                self.win._refresh_row(i)
+
+    def mark_ready(self, ticket):
+        self.ready_at[ticket] = time.monotonic()
+        for i, item in enumerate(self.win.edge_rows, len(self.win.items)):
+            if item.ticket == ticket:
+                item.status, item.done, item.speed, item.task = "校验中", item.total, 0.0, None
+                item.media_note = "文件校验通过，正在等待 Edge 确认交接。"
+                self.win._refresh_row(i)
+                break
 
     def abort(self, ticket):
         job = self.jobs.pop(ticket, None)
+        self.preview.pop(ticket, None)
+        self.ready_at.pop(ticket, None)
+        self.win._finish_edge(ticket)
         if job:
             job.stopped = True
 
@@ -264,13 +311,18 @@ class PrepareGate:
             _settle(req.future, _error("handoff preflight discarded", 409))
 
     def close(self):
+        for ticket in list(self.preview):
+            self.drop_preview(ticket)
         for ticket in list(self.jobs):
+            self.abort(ticket)
+        for ticket in list(self.ready_at):
             self.abort(ticket)
         for ticket in list(self.active):
             self.discard(ticket)
 
     def _expire(self, req):
         if self._detach(req):
+            self.drop_preview(req.ticket)
             self._revoke(req.ticket)
             _settle(req.future, _error("handoff preflight timed out", 408))
 
@@ -303,12 +355,17 @@ class PrepareGate:
             timer.setSingleShot(True)
             timer.timeout.connect(lambda: self._expire(req))
             timer.start(max(1, math.ceil((deadline - time.monotonic()) * 1000)))
+            if (payload["expected"].get("paused") is True and not _related_rows_active(self.win,record)
+                    and not any(it.url == url for it in self.win.edge_rows)):
+                self.preview[ticket] = deadline + 25
+                self.win._show_edge(ticket, record)
             threading.Thread(
                 target=self._probe, args=(req,), name="aeroget-handoff-preflight", daemon=True
             ).start()
         except Exception:
             _SLOTS.release()
             self._detach(req)
+            self.drop_preview(ticket)
             _settle(future, _error("handoff preflight unavailable", 503))
 
     def _probe(self, req):
@@ -369,11 +426,13 @@ class PrepareGate:
         if not self._detach(req):
             return
         if self.win._closing or req.future.done() or time.monotonic() >= req.deadline:
+            self.drop_preview(req.ticket)
             _settle(req.future, _error("handoff preflight expired", 408))
             return
         if failure is not None:
-            if req.proxy == routes.SYSTEM:
-                self.win._log("Edge 预检未通过，已保留浏览器下载 · " + routes.describe(req.proxy, req.url))
+            self.drop_preview(req.ticket)
+            reason = {408:"预检超时",503:"预检繁忙"}.get(failure.get("status_code"),"无法核对文件或连接来源")
+            self.win._log("Edge 保留原下载 · " + reason + " · " + req.record["expected"]["name"])
             _settle(req.future, failure)
             return
         try:
@@ -389,11 +448,14 @@ class PrepareGate:
             if time.monotonic() >= req.deadline or not _settle(req.future, _reply(req.ticket, "accepted")):
                 # No late result can authorize a start after Edge continued natively.
                 req.path.unlink(missing_ok=True)
+                self.drop_preview(req.ticket)
                 self._revoke(req.ticket)
                 _settle(req.future, _error("handoff preflight expired", 408))
         except ValueError as exc:
+            self.drop_preview(req.ticket)
             _settle(req.future, _error(str(exc), 400))
         except Exception:
+            self.drop_preview(req.ticket)
             _settle(req.future, _error("handoff staging could not be persisted", 500))
 
 
@@ -428,10 +490,18 @@ class Stage:
         self.heartbeat = time.monotonic()
         self.stopped = False
         self.task = self.running = None
+        self.speed = 0.0
+        self.phase = "排队"
         self.policy = win.policy
         self.budget = win.budget
         self.limiter = RateLimiter(row["limit_kb"] * 1024) if row["limit_kb"] else win.global_limiter
-        self.future = win.runner.submit(self.run())
+        self.future = None
+
+    def _progress(self, done, size, speed):
+        self.speed = speed
+
+    def _phase(self, phase):
+        self.phase = phase
 
     async def run(self):
         self.running = asyncio.current_task()
@@ -440,6 +510,7 @@ class Stage:
                 if self.stopped:
                     raise asyncio.CancelledError
                 proxy = routes.from_record(self.row)
+                self.speed, self.phase = 0.0, "准备"
                 self.task = Task(
                     self.row["url"],
                     self.target,
@@ -450,6 +521,8 @@ class Stage:
                     policy=self.policy,
                     limiter=self.limiter,
                     retries=1,
+                    progress=self._progress,
+                    phase=self._phase,
                 )
                 try:
                     result = await self.task.run()
@@ -460,6 +533,7 @@ class Stage:
                     status, delay = self.policy.decide(exc, proxy, attempt)
                     if status != "等待代理" or attempt == 2:
                         raise
+                    self.phase = "重试中"
                     await asyncio.sleep(max(0.4, delay))
         finally:
             self.running = None
@@ -480,10 +554,10 @@ def _stage(win, action, ticket, path, row):
     if not job:
         if action != "stage" or row.get("staging"):
             raise ValueError("暂存已中断")
-        if len(gate.jobs) >= min(_MAX_PREFLIGHTS, win.sp_tasks.value()):
-            return _error("接管任务已满", 503)
+        if len(gate.jobs) >= 100:
+            return _error("接管队列已满", 503)
         # Do not let a second request start another copy for the same URL.
-        if any(j.row["url"] == row["url"] for j in gate.jobs.values()):
+        if any(it.url == row["url"] and it.ticket != ticket for it in win.edge_rows):
             return _error("同一文件正在交接", 409)
         if row.get("already_present"):
             if not _existing_completion(_related_rows(win, row), row):
@@ -499,11 +573,19 @@ def _stage(win, action, ticket, path, row):
         try:
             _save(path, row)
             job = gate.jobs[ticket] = Stage(win, row, ticket)
+            if gate.preview.pop(ticket, None) is None:
+                win._show_edge(ticket, row)
+            gate.dispatch()
         except Exception:
-            _clean(row, ticket)
+            if ticket in gate.jobs:
+                gate.abort(ticket)
+            else:
+                _clean(row, ticket)
             raise
         win._log(f"Edge 暂停等待校验 · {row['expected']['name']}")
     job.heartbeat = time.monotonic()
+    if job.future is None:
+        return dict(_reply(ticket,"staging"), done=0, waiting=True)
     if not job.future.done():
         return dict(_reply(ticket, "staging"), done=job.task.done_bytes if job.task else 0)
     gate.jobs.pop(ticket, None)
@@ -516,8 +598,10 @@ def _stage(win, action, ticket, path, row):
             raise ValueError("文件长度发生变化")
         row.update(ready=True, file_id=[stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns])
         _save(path, row)
+        gate.mark_ready(ticket)
         return _reply(ticket, "ready")
     except Exception as exc:
+        gate.abort(ticket)
         win._log(f"Edge 交接未完成，退回浏览器 · {type(exc).__name__}")
         _clean(row, ticket)
         path.unlink(missing_ok=True)
@@ -623,10 +707,9 @@ def receive(win, payload, item_type):
         if not win._save_queue():
             win.items.pop()
             raise OSError("队列写入失败，保留交接记录")
-        win.table.insertRow(len(win.items) - 1)
-        win._refresh_row(len(win.items) - 1)
+        win.handoff_gate.ready_at.pop(ticket, None)
+        win._finish_edge(ticket, it)
         win._log(f"Edge 下载校验通过 · {dest.name}")
-        win.summary()
     if row.get("duplicate"):
         prior, _ = recovery.read_record(receipts, "items")
         tickets = [t for t in (prior or {}).get("tickets", []) if t != ticket][-255:] + [ticket]

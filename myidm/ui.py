@@ -193,6 +193,9 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.bridge = Bridge()
         self.quality_picker = QualityPicker(self)
         self.items: list[Item] = []
+        # Edge still owns these downloads until it acknowledges cancellation.
+        # Render them after the durable queue, outside its scheduler and save path.
+        self.edge_rows: list[Item] = []
         self.download_dir = Path.home() / "Downloads"
         self.global_limiter = RateLimiter(0)
         self._build()
@@ -205,12 +208,6 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.bridge.renamed.connect(self._on_renamed)
         self.bridge.log.connect(self._log)
         self.handoff_gate = handoff.PrepareGate(self)
-        self.edge_progress=self._label("", "dim")
-        self.edge_progress.setTextFormat(Qt.PlainText)
-        self.edge_progress.hide()
-        self.statusBar().addWidget(self.edge_progress,1)
-        self.statusBar().setSizeGripEnabled(False)
-        self.statusBar().hide()
         self.bridge.handoff_preflight.connect(self._on_handoff_preflight, Qt.QueuedConnection)
         self.bridge.external_added.connect(self._on_external_add)
         self.bridge.video_requested.connect(self._on_video_request, Qt.QueuedConnection)
@@ -218,9 +215,9 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.e_dir.setText(str(self.download_dir))
         self._load_queue()
         self._pulse = QTimer(self)
+        self._pulse.timeout.connect(self.handoff_gate.tick)
         self._pulse.timeout.connect(lambda: self.summary(True))
         self._pulse.timeout.connect(lambda: self.recover_due())
-        self._pulse.timeout.connect(self.handoff_gate.tick)
         self._pulse.start(500)
         self.summary()
         self.api_config = load_or_create_api_config()
@@ -865,8 +862,50 @@ class MainWindow(RecoveryControls, QMainWindow):
             b.setIcon(QIcon(self.icon_pix(self.views[i][1], "accent" if i == index else "muted")))
         self.filter_all()
 
+    def _row_item(self, row):
+        if row < len(self.items):
+            return self.items[row]
+        return self.edge_rows[row - len(self.items)]
+
+    def _show_edge(self, ticket, record):
+        item = Item(url=record["url"], dest=Path(record["dest"]), ticket=ticket,
+                    conns=record["conns"], proxy=routes.from_record(record),
+                    limit_kb=record["limit_kb"], total=record["expected"]["size"], status="准备",
+                    media_note="Edge 正在等待交接，校验通过后保存文件。")
+        self.edge_rows.append(item)
+        row = len(self.items) + len(self.edge_rows) - 1
+        self.table.insertRow(row)
+        self._refresh_row(row)
+        self.summary()
+        if not self.table.isRowHidden(row) and not self.table.selectedItems():
+            self.table.scrollToItem(self.table.item(row, 0))
+
+    def _finish_edge(self, ticket, committed=None):
+        # The completed item has already been saved. Reuse its visible cells
+        # when possible, including the usual case of one active handoff.
+        index = next((i for i, it in enumerate(self.edge_rows) if it.ticket == ticket), None)
+        row = len(self.items) - int(committed is not None)
+        if index is not None:
+            item = self.edge_rows.pop(index)
+            item.speed, item.task = 0.0, None
+            if committed is None:
+                item.status, item.media_note = "已撤回", "交接未完成，请查看 Edge 下载列表。"
+                self.table.removeRow(row + index)
+                self.summary()
+                return
+            item.dest, item.status, item.done = committed.dest, committed.status, committed.done
+            item.media_note = ""
+            self.items[row] = item
+            if index:
+                self.table.removeRow(row + index)
+        if committed is not None:
+            if index != 0:
+                self.table.insertRow(row)
+            self._refresh_row(row)
+            self.summary()
+
     def filter_row(self, row):
-        it = self.items[row]
+        it = self._row_item(row)
         group = self.views[self.section][2]
         category = self.type_filter.currentData()
         hide = bool(
@@ -879,7 +918,7 @@ class MainWindow(RecoveryControls, QMainWindow):
 
     def filter_all(self):
         self.table.clearSelection()
-        for row in range(len(self.items)):
+        for row in range(len(self.items) + len(self.edge_rows)):
             self.filter_row(row)
         self.update_buttons()
         self.summary()
@@ -890,20 +929,21 @@ class MainWindow(RecoveryControls, QMainWindow):
 
     def _apply_visual_order(self, *_):
         self._visual_sort_timer.stop()
-        if self.table.rowCount() != len(self.items):
+        displayed = self.items + self.edge_rows
+        if self.table.rowCount() != len(displayed):
             return
         mode = self.task_sort.currentData()
-        desired = list(range(len(self.items)))
+        desired = list(range(len(displayed)))
         if mode == "recent":
             desired.reverse()
         elif mode in ("name-asc", "name-desc"):
-            desired.sort(key=lambda r: self.items[r].dest.name.casefold(), reverse=(mode == "name-desc"))
+            desired.sort(key=lambda r: displayed[r].dest.name.casefold(), reverse=(mode == "name-desc"))
         elif mode in ("size-asc", "size-desc"):
             sign = 1 if mode == "size-asc" else -1
             desired.sort(
                 key=lambda r: (
-                    not (self.items[r].total or self.items[r].status == "完成"),
-                    sign * self.items[r].total,
+                    not (displayed[r].total or displayed[r].status == "完成"),
+                    sign * displayed[r].total,
                 )
             )
         # Table rows equal queue indexes throughout download, recovery and remove paths.
@@ -922,10 +962,11 @@ class MainWindow(RecoveryControls, QMainWindow):
             self.table.setUpdatesEnabled(updates)
 
     def summary(self, tick=False):
-        counts = Counter(it.status for it in self.items)
-        live = [it for it in self.items if it.status in ("准备", "下载中")]
+        displayed = self.items + self.edge_rows
+        counts = Counter(it.status for it in displayed)
+        live = [it for it in displayed if it.status in ("准备", "下载中")]
         for i, (_, _, states) in enumerate(self.views):
-            n = len(self.items) if not i else sum(counts[s] for s in states)
+            n = len(displayed) if not i else sum(counts[s] for s in states)
             self.badges[i].setText(str(n))
         self.tasks_label.setText(str(len(live)))
         self.done_label.setText(str(counts["完成"]))
@@ -959,9 +1000,9 @@ class MainWindow(RecoveryControls, QMainWindow):
             else:
                 self.empty_text.setText("还没有下载任务")
                 self.empty_hint.setText("在上方粘贴链接，或把链接拖到窗口中")
-        self.btn_start.setEnabled(any(counts[s] for s in ("排队", "已暂停", "失败") + recovery.WAITING))
+        self.btn_start.setEnabled(any(it.status in ("排队", "已暂停", "失败") + recovery.WAITING for it in self.items))
         self.btn_pause.setEnabled(
-            bool(live or counts["排队"] or any(counts[t] for t in recovery.ACTIVE + recovery.WAITING))
+            any(it.status in recovery.ACTIVE + recovery.WAITING + ("排队",) for it in self.items)
         )
         self.update_buttons()
 
@@ -988,8 +1029,10 @@ class MainWindow(RecoveryControls, QMainWindow):
             else "请选择一项已停止的未完成任务"
         )
         self.btn_cancel.setEnabled(any(it.status not in ("完成", "已取消") for it in selected))
-        for btn in (self.btn_remove, self.btn_detail, self.btn_open_task):
-            btn.setEnabled(bool(selected))
+        self.btn_remove.setEnabled(bool(selected))
+        visible_selection = bool(self._selected_rows(include_edge=True))
+        self.btn_detail.setEnabled(visible_selection)
+        self.btn_open_task.setEnabled(visible_selection)
 
     def toggle_selected(self):
         indices = self._selected_rows()
@@ -1103,8 +1146,9 @@ class MainWindow(RecoveryControls, QMainWindow):
         menu.deleteLater()
 
     def show_selected(self):
-        if self._selected_rows():
-            self.do_detail(self._selected_rows()[0], 0)
+        rows = self._selected_rows(include_edge=True)
+        if rows:
+            self.do_detail(rows[0], 0)
 
     # ---------- queue persistence ----------
     def _queue_file(self) -> Path:
@@ -1277,10 +1321,11 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.global_limiter.rate = self.sp_limit.value() * 1024.0
 
     def _refresh_row(self, row: int) -> None:
-        if row < 0 or row >= len(self.items):
+        if row < 0 or row >= len(self.items) + len(self.edge_rows):
             return
-        it = self.items[row]
-        if it.task is not None and it.task.dest != it.dest:
+        it = self._row_item(row)
+        pending = row >= len(self.items)
+        if not pending and it.task is not None and it.task.dest != it.dest:
             it.dest = it.task.dest
         name = it.dest.name
         eta = (it.total - it.done) / it.speed if it.speed and it.total > it.done else 0
@@ -1314,7 +1359,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 )
                 cell.setToolTip((it.media_note+" · " if it.media_note else "") + fmt_bytes(it.done) + " / " + (fmt_bytes(it.total) if it.total else "未知"))
             elif c == 5:
-                cell.setToolTip(routes.MODES[routes.mode_of(it.proxy)] + "\n" + (it.error or it.status))
+                cell.setToolTip(routes.MODES[routes.mode_of(it.proxy)] + "\n" + (it.media_note if pending else it.error or it.status))
         self.filter_row(row)
         self._queue_visual_sort()
 
@@ -1332,11 +1377,11 @@ class MainWindow(RecoveryControls, QMainWindow):
 
     def do_open_selected_dir(self) -> None:
         """打开选中任务所在的文件夹；文件已存在时在资源管理器中选中它。"""
-        rows = self._selected_rows()
+        rows = self._selected_rows(include_edge=True)
         if not rows:
             self.do_open_dir()
             return
-        it = self.items[rows[0]]
+        it = self._row_item(rows[0])
         folder = it.dest.parent
         try:
             folder.mkdir(parents=True, exist_ok=True)
@@ -1389,7 +1434,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         )
 
     def _existing(self):
-        return {batch.key(it.url) for it in self.items if it.status not in ("完成", "已取消")}
+        return {batch.key(it.url) for it in self.items + self.edge_rows if it.status not in ("完成", "已取消")}
 
     def enqueue_batch(self, urls):
         proxy = self.selected_proxy()
@@ -1408,8 +1453,8 @@ class MainWindow(RecoveryControls, QMainWindow):
             del self.items[before:]
             raise
         if added:
-            self.table.setRowCount(len(self.items))
             for i in range(before, len(self.items)):
+                self.table.insertRow(i)
                 self._refresh_row(i)
             self.search.clear()
             self.select_view(0)
@@ -1487,7 +1532,7 @@ class MainWindow(RecoveryControls, QMainWindow):
             fut.set_result((500, {"error": "video-queue-failed"}))
 
     def _enqueue(self, item):
-        for row, old in enumerate(self.items):
+        for row, old in enumerate(self.items + self.edge_rows):
             if (batch.key(old.url)==batch.key(item.url) and old.preferred_quality == item.preferred_quality
                     and old.status in recovery.ACTIVE + recovery.WAITING + ("排队","已暂停")):
                 return row + 1, True
@@ -1832,12 +1877,12 @@ class MainWindow(RecoveryControls, QMainWindow):
                 self._refresh_row(row)
         self._schedule()
 
-    def _selected_rows(self) -> list[int]:
+    def _selected_rows(self, *, include_edge=False) -> list[int]:
         return sorted(
             {
                 idx.row()
                 for idx in self.table.selectionModel().selectedRows()
-                if not self.table.isRowHidden(idx.row())
+                if not self.table.isRowHidden(idx.row()) and (include_edge or idx.row() < len(self.items))
             },
             reverse=True,
         )
@@ -1900,9 +1945,9 @@ class MainWindow(RecoveryControls, QMainWindow):
         self._schedule()
 
     def do_detail(self, row: int, _col: int):
-        if not 0 <= row < len(self.items):
+        if not 0 <= row < len(self.items) + len(self.edge_rows):
             return
-        it = self.items[row]
+        it = self._row_item(row)
         dlg = QDialog(self)
         dlg.resize(610, 460)
         dlg.setWindowTitle("任务详情")
