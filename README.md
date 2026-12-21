@@ -2,6 +2,8 @@
 
 Windows 下载管理器，含 PySide6 桌面端和 Edge 扩展。当前源码版本为 **v1.2.0**。
 
+查看[迭代说明](CHANGELOG.md)，了解各版主要变化。最新的画质选择、B 站登录画质和播放器按钮修复已在 `main` 分支提供，原始 `v1.2.0` 标签保持不变。
+
 ## 开始使用
 
 1. 在 Windows 上准备 Python、PySide6 和配套的 imageio-ffmpeg。启动器会检查本机 FFmpeg 文件和版本，详见 [运行说明](README-1.2.0.md)。
