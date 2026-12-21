@@ -11,7 +11,24 @@ from .core.media_url import media_address
 from .core.dl import safe_filename
 from .core.hls_remux import Remuxer
 from .core.hls_download import download_hls, download_clear_mp4
-from .core.dash import download_dash
+from .core.dash import download_dash, resolve_tracks
+from .core.hls_download import _CheckedRoute, _playlist
+from .core.proxy import Route
+
+
+async def probe_qualities(url, kind, proxy):
+    """Read only the playlist or track metadata, never media bytes."""
+    async with asyncio.timeout(10):
+        route = Route(proxy)
+        if kind == "m3u8":
+            master = await _playlist(url, _CheckedRoute(route, url),
+                                     allow_discontinuities=True, inspect_only=True)
+            labels = master.labels
+        else:
+            _, (videos, _, _) = await resolve_tracks(url, route, kind == "bili")
+            labels = [track.label for track in videos]
+        return list(dict.fromkeys(labels))[:64]
+
 
 def safe_error(exc: Exception) -> str:
     if isinstance(exc, TimeoutError):
@@ -72,7 +89,7 @@ def filename(url):
 
 class MediaTask:
     """One scheduler slot and one progress source, including both DASH tracks."""
-    def __init__(self, item, limiter, report):
+    def __init__(self, item, limiter, report, choose_quality):
         self.dest, self.proxy, self.url, self.kind = item.dest, item.proxy, item.url, item.media
         self.done_bytes = self.size = self.connections = 0
         self.limiter, self.report = limiter, report
@@ -81,7 +98,9 @@ class MediaTask:
         self.last = time.monotonic()
         self.previous = 0
         self.speed = 0.0
-        self.quality = ""
+        self.quality = item.preferred_quality
+        self.selection = item.bili_selection
+        self.choose_quality = choose_quality
 
     def pause(self):
         self.paused = True
@@ -128,21 +147,34 @@ class MediaTask:
         self.report(self.done_bytes,self.size,0.0 if final else self.speed,
                     min(.99,(self.n+fraction)/self.count),text,final)
 
-    async def best(self, labels):
-        self.quality = labels[0].split(" · ")[0]
-        return 0
+    async def choose(self, labels):
+        await self.checkpoint()
+        options = tuple(dict.fromkeys(labels))
+        index = await self.choose_quality(options) if len(options)>1 else 0
+        if index is None:
+            raise asyncio.CancelledError
+        self.quality = options[index]
+        await self.checkpoint()
+        self.update(0)
+        return labels.index(self.quality)
 
     async def run(self):
         codec = Remuxer.from_environment()
         if codec is None:
             raise ValueError("请使用随包启动器加载 FFmpeg，视频合并需要本机组件。")
         params=dict(proxy=self.proxy,local_remux=codec,on_progress=self)
+        if self.quality:
+            params["preferred"] = self.quality
         if self.kind=="mp4":
             result=await download_clear_mp4(self.url,self.dest,**params,response_hint=True)
         elif self.kind=="m3u8":
-            result=await download_hls(self.url,self.dest,**params,choose=self.best)
+            result=await download_hls(self.url,self.dest,**params,choose=self.choose)
         else:
-            result=await download_dash(self.url,self.dest,**params,choose=self.best,bilibili=self.kind=="bili")
+            try:
+                result=await download_dash(self.url,self.dest,**params,choose=self.choose,
+                                           bilibili=self.kind=="bili",selection=self.selection)
+            finally:
+                self.selection = None
         self.dest=result
         self.connections=0
         self.done_bytes=self.size=result.stat().st_size

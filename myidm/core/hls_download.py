@@ -29,7 +29,7 @@ from .hls_remux import (
     remux_local,
     verified_mp4,
 )
-from .media_url import public_query
+from .media_url import public_query, quality_index
 
 MAX_MANIFEST_REQUESTS = 4
 MAX_SEGMENT_BYTES = 64 * 1024 * 1024
@@ -162,7 +162,8 @@ async def _response(
         conn.discard()
 
 
-async def _playlist(url: str, route: _CheckedRoute, *, allow_discontinuities=False, choose=None) -> Manifest:
+async def _playlist(url: str, route: _CheckedRoute, *, allow_discontinuities=False, choose=None,
+                    inspect_only=False, preferred="") -> Manifest:
     visited: set[str] = set()
     for depth in range(MAX_MANIFEST_REQUESTS):
         if url in visited:
@@ -182,6 +183,8 @@ async def _playlist(url: str, route: _CheckedRoute, *, allow_discontinuities=Fal
         except ManifestError as exc:
             raise HLSDownloadError(str(exc)) from exc
         if manifest.segments:
+            if preferred:
+                raise HLSDownloadError("所选画质已不可用，请刷新播放器后重新选择。")
             if len(manifest.segments) > MAX_SEGMENTS:
                 raise HLSDownloadError("HLS 分片数量超过限制")
             return manifest
@@ -189,7 +192,15 @@ async def _playlist(url: str, route: _CheckedRoute, *, allow_discontinuities=Fal
             raise HLSDownloadError("HLS 清单没有可下载的分片")
         # The parser supplies only video variants in descending quality order.
         # Failing the selected variant is explicit; no automatic fallback.
-        index = await choose(manifest.labels) if choose and len(manifest.variants) > 1 else 0
+        index = 0
+        if len(manifest.variants) > 1:
+            if inspect_only:
+                return manifest
+            if preferred:
+                index = quality_index(manifest.labels, preferred)
+                preferred = ""
+            elif choose:
+                index = await choose(manifest.labels)
         url = manifest.variants[index]
     raise HLSDownloadError("HLS 清单嵌套超过限制")
 
@@ -300,6 +311,7 @@ async def download_hls(
     on_progress: Progress | None = None,
     local_remux: Remuxer | None = None,
     choose=None,
+    preferred="",
 ) -> Path:
     """Download clear HLS VOD; produce real MP4 only with explicitly configured offline FFmpeg."""
     dest = Path(dest)
@@ -316,7 +328,8 @@ async def download_hls(
     temp: Path | None = None
     try:
         async with asyncio.timeout(DOWNLOAD_TIMEOUT):
-            plan = await _playlist(url, route, allow_discontinuities=local_remux is not None, choose=choose)
+            plan = await _playlist(url, route, allow_discontinuities=local_remux is not None,
+                                   choose=choose, preferred=preferred)
             dest.parent.mkdir(parents=True, exist_ok=True)
             if plan.epochs:
                 if not isinstance(local_remux, Remuxer):

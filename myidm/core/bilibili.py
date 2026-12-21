@@ -1,13 +1,14 @@
-"""Resolve a public Bilibili video page at job start. No browser sessions or cached CDN links."""
+"""Resolve a Bilibili page without importing browser cookies or storing CDN links."""
 import asyncio
 import json
 import re
 import zlib
+from dataclasses import dataclass
 from urllib.parse import urlsplit, parse_qs
 
 from . import net, proxy as routes
 from .dash import Track, DashError
-from .hls_download import _CheckedRoute, _parts
+from .hls_download import HLSDownloadError, _CheckedRoute, _parts
 from .hls_remux import MAX_SECONDS
 
 ID = re.compile(r"(?:BV[A-Za-z0-9]{10}|av[1-9]\d{0,17})", re.I)
@@ -36,6 +37,57 @@ def cdn(url):
             or not re.fullmatch(r"[a-z0-9.-]+",u.hostname)):
         raise DashError("B 站音视频地址不属于支持的媒体域名。")
     return url
+
+
+def media_servers(track):
+    """Pick supported HTTPS mirrors from this representation only."""
+    servers = []
+    for key in ("baseUrl", "base_url", "backupUrl", "backup_url"):
+        candidates = track.get(key)
+        if isinstance(candidates, str):
+            candidates = [candidates]
+        if not isinstance(candidates, list):
+            continue
+        for address in candidates[:8]:
+            if not isinstance(address, str) or address in servers:
+                continue
+            try:
+                servers.append(cdn(address))
+            except (ValueError, HLSDownloadError):
+                continue
+            if len(servers) == 3:
+                return tuple(servers)
+    return tuple(servers)
+
+
+@dataclass(frozen=True, repr=False)
+class EdgeSelection:
+    cid: int
+    duration: float
+    video: Track
+    audio: Track
+
+
+def edge_selection(source, quality):
+    """Accept only the two selected HTTPS tracks, never browser headers or a session."""
+    if not isinstance(source, dict) or set(source) != {"cid", "duration", "height", "video", "audio"}:
+        raise DashError("无效的分轨信息。")
+    cid, duration, height = source["cid"], source["duration"], source["height"]
+    if (type(cid) is not int or not 0 < cid < 2**53 or
+            type(duration) not in (int, float) or not 0 < duration <= MAX_SECONDS or
+            type(height) is not int or not 0 < height <= 2160 or
+            quality.split(" · ")[0] != f"{height}p"):
+        raise DashError("分轨信息与所选画质不符。")
+
+    def selected(key, label, h):
+        urls = source[key]
+        if (not isinstance(urls, list) or not 1 <= len(urls) <= 3
+                or any(not isinstance(u, str) for u in urls)):
+            raise DashError("无效的轨道地址。")
+        valid = tuple(cdn(address) for address in urls)
+        return Track(label, valid[:1], 0, h, valid[1:])
+
+    return EdgeSelection(cid, duration, selected("video", quality, height), selected("audio", "AAC", 0))
 
 
 class BiliRoute(_CheckedRoute):
@@ -116,21 +168,32 @@ def tracks(reply, seconds):
     def pick(role,codec):
         choices=[]
         for t in dash.get(role) or []:
+            if not isinstance(t, dict):
+                continue
             if (not str(t.get("codecs","")).lower().startswith(codec) or
                 any(t.get(k) for k in ("drm","drm_key","contentProtection","widevine","pssh","license_url"))):
                 continue
-            height=int(t.get("height") or 0)
+            try:
+                height=int(t.get("height") or 0)
+                bitrate = int(t.get("bandwidth") or 0)
+            except (ValueError, TypeError, OverflowError):
+                continue
             if role=="video" and not 0<height<=2160:
                 continue
-            address=cdn(t.get("baseUrl") or t.get("base_url"))
-            choices.append(Track(f"{height}p" if height else "AAC",(address,),int(t["bandwidth"]),height))
+            addresses = media_servers(t)
+            if not addresses or not 0 <= bitrate <= 10**12:
+                continue
+            label = f"{height}p" if height else "AAC"
+            if height and bitrate:
+                label += f" · {bitrate / 1000:.0f} kbps"
+            choices.append(Track(label, addresses[:1], bitrate, height, addresses[1:]))
         if not choices:
-            raise DashError("未找到公开可用的 H.264 视频或 AAC 音频。")
+            raise DashError("B 站没有返回可用的 H.264 视频线路。" if role=="video" else "B 站没有返回可用的 AAC 音频线路。")
         return sorted(choices,key=lambda t:(t.height,t.bandwidth),reverse=True)
     return pick("video","avc1"),pick("audio","mp4a")[0],duration
 
 
-async def resolve(page, base):
+async def resolve(page, base, selection=None):
     page=page_url(page)
     if not page:
         raise DashError("无效的 B 站视频页。")
@@ -138,6 +201,10 @@ async def resolve(page, base):
     try:
         info=page_info(await metadata(page,route,"B 站视频页"),page)
         bvid,cid,seconds=info
+        if selection is not None:
+            if not isinstance(selection, EdgeSelection) or cid != selection.cid or not seconds or abs(seconds-selection.duration)>2:
+                raise DashError("所选分 P 或时长与当前页面不一致，请在 Edge 重新选择画质。")
+            return route, ([selection.video], selection.audio, selection.duration)
         url=f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=80&fnval=16"
         data=json.loads(await metadata(url,route,"B 站播放信息"))
         return route,tracks(data,seconds)

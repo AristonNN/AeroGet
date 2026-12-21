@@ -191,6 +191,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "handoff_protocol": 2,
                 "port": self.api.port,
                 "capabilities": [VIDEO_CAPABILITY, VIDEO_MP4_CAPABILITY, "clear-dash-v1", "media-response-v2"]
+                + (["quality-menu-v1", "bili-selection-v1"] if self.api.on_qualities else [])
                 if self.api.on_video is not None
                 else [],
             },
@@ -214,10 +215,11 @@ class _Handler(BaseHTTPRequestHandler):
             "/handoff/stage",
             "/handoff/status",
             "/video/add",
+            "/video/qualities",
         ):
             self._send_json(404, {"ok": False, "error": "not found"}, origin)
             return
-        if path == "/video/add":
+        if path in ("/video/add", "/video/qualities"):
             if self.api.on_video is None:
                 self._send_json(404, {"ok": False, "error": "video-unavailable"}, origin)
                 return
@@ -245,6 +247,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if not isinstance(payload, dict):
             self._send_json(400, {"ok": False, "error": "json object required"}, origin)
+            return
+        if path == "/video/qualities":
+            status, result = self.api.qualities(payload)
+            self._send_json(status, result, origin)
             return
         if path == "/video/add":
             status, result = self.api.accept_video(payload)
@@ -312,12 +318,15 @@ class LocalApiServer:
         on_add: Callable[[dict], dict],
         logger: Optional[Callable[[str], None]] = None,
         *,
-        on_video: Callable[[str, str, str], tuple[int, dict]] | None = None,
+        on_video: Callable[..., tuple[int, dict]] | None = None,
+        on_qualities: Callable[[str, str], list[str]] | None = None,
     ) -> None:
         self.token = token
         self.preferred_port = int(port)
         self.on_add = on_add
         self.on_video = on_video
+        self.on_qualities = on_qualities
+        self._probes = threading.BoundedSemaphore(3)
         self._video_lock = threading.Lock()
         self._video_receipts: OrderedDict[str, str] = OrderedDict()
         self.logger = logger or (lambda _msg: None)
@@ -325,10 +334,56 @@ class LocalApiServer:
         self.thread: Optional[threading.Thread] = None
         self.port: Optional[int] = None
 
+    def qualities(self, payload: dict) -> tuple[int, dict]:
+        from .media_url import media_address
+        if not self.on_qualities:
+            return 404, {"error": "video-unavailable"}
+        if (set(payload) != {"url", "kind"} or payload["kind"] not in ("bili", "m3u8", "mpd")
+                or not media_address(payload["url"], payload["kind"])):
+            return 400, {"error": "unsupported-media-url"}
+        if not self._probes.acquire(blocking=False):
+            return 429, {"error": "video-busy"}
+        try:
+            labels = self.on_qualities(payload["url"], payload["kind"])
+            return 200, {"qualities": labels}
+        except TimeoutError:
+            return 504, {"error": "quality-timeout"}
+        except Exception as exc:
+            from .dash import DashError
+            from .net import HttpError
+            from .proxy import Unavailable
+            if isinstance(exc, Unavailable):
+                return 502, {"error": "quality-proxy"}
+            if isinstance(exc, HttpError):
+                return 502, {"error": "quality-http", "status": exc.status}
+            if payload["kind"] == "bili" and isinstance(exc, DashError):
+                return 502, {"error": "bili-no-tracks"}
+            return 502, {"error": "quality-unavailable"}
+        finally:
+            self._probes.release()
+
     def accept_video(self, payload: dict) -> tuple[int, dict]:
         # Only paired extension requests; never accept cookies or custom headers.
         allowed = {"url", "kind", "request_id"}
         kind = payload.get("kind")
+        quality = payload.get("quality", "")
+        selection = None
+        if "selection" in payload:
+            allowed.add("selection")
+            if kind != "bili" or not quality or not isinstance(quality, str):
+                return 400, {"error": "invalid-selection"}
+            from .bilibili import edge_selection
+            from .hls_download import HLSDownloadError
+            try:
+                selection = edge_selection(payload["selection"], quality)
+            except (ValueError, HLSDownloadError):
+                return 400, {"error": "invalid-selection"}
+        if "quality" in payload:
+            allowed.add("quality")
+            if (not self.on_qualities or kind not in ("bili", "m3u8", "mpd")
+                    or not isinstance(quality, str)
+                    or not re.fullmatch(r"(?:[0-9]{1,6}p|视频)(?: · [0-9]{1,16} kbps)?", quality)):
+                return 400, {"error": "invalid-quality"}
         if set(payload) != allowed:
             return 400, {"ok": False, "error": "unexpected-fields"}
         request_id, url = payload.get("request_id"), payload.get("url")
@@ -340,7 +395,7 @@ class LocalApiServer:
             return 400, {"ok": False, "error": "unsupported-media-url"}
         import hashlib
 
-        identity = hashlib.sha256((kind + "\n" + url).encode()).hexdigest()
+        identity = hashlib.sha256((kind + "\n" + url + "\n" + quality).encode()).hexdigest()
         if not self._video_lock.acquire(timeout=2.0):
             return 409, {"ok": False, "error": "video-busy"}
         try:
@@ -352,7 +407,8 @@ class LocalApiServer:
             if self.on_video is None:
                 return 404, {"ok": False, "error": "video-unavailable"}
             try:
-                status, result = self.on_video(url, request_id, kind)
+                extra = (quality, selection) if selection else (quality,) if quality else ()
+                status, result = self.on_video(url, request_id, kind, *extra)
             except Exception:
                 return 500, {"ok": False, "error": "video-queue-failed"}
             if status != 202 or result.get("accepted") is not True:

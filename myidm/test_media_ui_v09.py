@@ -182,6 +182,94 @@ class VideoQueueUI(unittest.TestCase):
             self.assertEqual(win.items[0].media,"m3u8")
             self.assertEqual(win.items[0].dest.name,"video.mp4")
 
+    def test_serial_quality_prompts_and_shutdown(self):
+        win = self.window()
+        win.sp_tasks.setValue(3)
+        chosen = []
+
+        async def fake(url, dest, *, choose, **kwargs):
+            index = await choose(("1080p · 2500 kbps", "720p · 1200 kbps"))
+            chosen.append((dest.name, index))
+            dest.write_bytes(b"ok")
+            return dest
+
+        with patch.object(media.Remuxer, "from_environment", return_value=object()), \
+             patch.object(media, "download_hls", fake):
+            for name in ("one", "two", "three"):
+                win.e_url.setText(f"https://example.test/{name}.m3u8")
+                win.btn_add.click()
+            picker = win.quality_picker
+            self.until(lambda: len(picker.pending) == 3)
+            self.assertFalse(chosen)
+            self.assertEqual(win.table.item(0, 5).text(), "待选画质")
+            first, second, third = [item for item, _ in picker.pending.values()]
+            picker.dialog.reject()
+            self.until(lambda: first.status == "已取消" and len(picker.pending) == 2)
+            self.assertFalse(first.dest.exists())
+            picker.dialog.options.setCurrentIndex(1)
+            picker.dialog.download.click()
+            self.until(lambda: second.status == "完成" and len(picker.pending) == 1)
+            self.assertEqual(chosen, [(second.dest.name, 1)])
+            win.close()
+            self.assertFalse(win.runner.isRunning())
+            self.assertFalse(picker.pending or third.dest.exists())
+
+    def test_quality_receipts_and_stale_selection(self):
+        from .core.media_url import quality_index
+        calls = []
+        service = local_api.LocalApiServer(
+            "test", 0, lambda p: {},
+            on_qualities=lambda url, kind: ["720p", "360p"],
+            on_video=lambda *args: (calls.append(args) or (202, {"accepted": True})),
+        )
+        req = dict(url="https://example.test/master.m3u8", kind="m3u8")
+        self.assertEqual(service.qualities(req), (200, {"qualities": ["720p", "360p"]}))
+        self.assertFalse(calls)
+        self.assertEqual(service.qualities(dict(req, headers={}))[0], 400)
+        data = dict(req, request_id="a" * 32, quality="360p")
+        self.assertEqual(service.accept_video(data)[0], 202)
+        self.assertTrue(service.accept_video(data)[1]["duplicate"])
+        self.assertEqual(service.accept_video(dict(data, quality="720p"))[0], 409)
+        self.assertEqual(service.accept_video(dict(data, quality="https://example.test/"))[0], 400)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][-1], "360p")
+        self.assertEqual(quality_index(["360p","720p"], "720p"), 1)
+        with self.assertRaises(ValueError):
+            quality_index(["1080p", "720p"], "360p")
+
+    def test_bili_public_backups_do_not_suppress_valid_qualities(self):
+        primary = "https://example.edge.mountaintoys.cn:4483/main.m4s"
+        v1, v2, audio = ["https://media.bilivideo.com/" + name for name in ("v1", "v2", "audio")]
+        stream = dict(codecs="avc1.64001F", baseUrl=primary, bandwidth=710000)
+        data = dict(timelength=3000, accept_quality=[116, 80, 64, 32, 16], dash=dict(
+            video=[dict(stream, height=1080), dict(stream, height=720, drm=True, backupUrl=[v1]),
+                   dict(stream, height=360, backupUrl=[None, "bad", v2]),
+                   dict(stream, height=480, backup_url=[v1, v1, v2])],
+            audio=[dict(codecs="mp4a.40.2", base_url=primary, backupUrl=[audio])]))
+        videos, sound, _ = bilibili.tracks(dict(code=0, data=data), 3)
+        self.assertEqual([t.height for t in videos], [480, 360])
+        self.assertEqual(videos[0].urls, (v1,))
+        self.assertEqual(videos[0].mirrors, (v2,))
+        self.assertEqual(sound.urls, (audio,))
+
+    def test_bili_edge_selection_rejects_mismatch_and_extra_fields(self):
+        from .core.hls_download import HLSDownloadError
+        item = dict(cid=2, duration=5, height=1080, video=["https://media.bilivideo.com/v.m4s"],
+                    audio=["https://media.bilivideo.com/a.m4s"])
+        label = "1080p · 2000 kbps"
+        pick = bilibili.edge_selection(item, label)
+        self.assertNotIn("bilivideo", repr(pick))
+        for bad in (dict(item, height=480), dict(item, headers={}), dict(item, audio=[]),
+                    dict(item, video=["https://not.bilivideo.com.example.com/a"]),
+                    dict(item, video=["https://x.bilivideo.com/a?token=test"])):
+            with self.assertRaises((ValueError, HLSDownloadError)):
+                bilibili.edge_selection(bad, label)
+        page = media.page_url("BV1Fb4111732")
+        with patch.object(bilibili, "metadata", return_value=""), \
+                patch.object(bilibili, "page_info", return_value=("BV1Fb4111732", 1, 5)):
+            with self.assertRaises(bilibili.DashError):
+                asyncio.run(bilibili.resolve(page, media.Route(None), pick))
+
     def test_bili_parts_and_public_only(self):
         import json
         page=media.page_url("https://www.bilibili.com/video/BV1Fb4111732/?foo=123&p=2")

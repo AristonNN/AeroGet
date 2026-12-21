@@ -61,6 +61,7 @@ from PySide6.QtWidgets import (
 from . import batch, handoff
 from .appearance import ThemeController, appearance_stylesheet
 from . import media_ui as media
+from .quality import QualityPicker
 from .speed_panel import SegmentPanel, SpeedChart
 from .core import proxy as routes
 from .core import recovery
@@ -134,6 +135,8 @@ class Item:
     media: str = ""
     fraction: float = 0.0
     media_note: str = ""
+    preferred_quality: str = ""
+    bili_selection: object = field(default=None, repr=False)  # In memory only.
 
 
 class Bridge(QObject):
@@ -144,7 +147,8 @@ class Bridge(QObject):
     phase = Signal(object, str)
     log = Signal(str)
     external_added = Signal(object, object)  # payload, Future
-    video_requested = Signal(str, str, object)
+    video_requested = Signal(str, str, str, object, object)
+    probe_requested = Signal(str, str, object)
     media_progress = Signal(object, object)
     handoff_preflight = Signal(object, object)  # request, failure
 
@@ -187,6 +191,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.runner = Runner()
         self.runner.start()
         self.bridge = Bridge()
+        self.quality_picker = QualityPicker(self)
         self.items: list[Item] = []
         self.download_dir = Path.home() / "Downloads"
         self.global_limiter = RateLimiter(0)
@@ -209,6 +214,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.bridge.handoff_preflight.connect(self._on_handoff_preflight, Qt.QueuedConnection)
         self.bridge.external_added.connect(self._on_external_add)
         self.bridge.video_requested.connect(self._on_video_request, Qt.QueuedConnection)
+        self.bridge.probe_requested.connect(self._on_probe_request, Qt.QueuedConnection)
         self.e_dir.setText(str(self.download_dir))
         self._load_queue()
         self._pulse = QTimer(self)
@@ -224,6 +230,7 @@ class MainWindow(RecoveryControls, QMainWindow):
             port=int(self.api_config.get("port", 0)),
             on_add=self._external_add,
             on_video=self._external_video,
+            on_qualities=self._external_qualities,
             logger=lambda msg: self.bridge.log.emit(msg),
         )
         try:
@@ -1140,6 +1147,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                     error=rec.get("error", ""),
                     ticket=rec.get("ticket", ""),
                     media=rec.get("media", ""),
+                    preferred_quality=rec.get("preferred_quality", ""),
                 )
                 if item.media:
                     if item.media not in ("bili","mp4","mpd","m3u8") or media.classify(item.url,item.media)[1]!=item.media:
@@ -1198,6 +1206,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                     {
                         "url": it.url,
                         "media": it.media,
+                        "preferred_quality": it.preferred_quality,
                         "ticket": it.ticket,
                         "dest": str(it.dest),
                         "conns": it.conns,
@@ -1285,7 +1294,8 @@ class MainWindow(RecoveryControls, QMainWindow):
                 if it.retry_at and it.status in recovery.WAITING
                 else (fmt_eta(eta) if eta else "—")
             ),
-            ({"准备":"解析中","校验中":"合并校验" if it.media!="mp4" else "校验中"}.get(it.status,it.status)
+            ("待选画质" if self.quality_picker.waiting(it) and it.status in recovery.ACTIVE else
+             {"准备":"解析中","校验中":"合并校验" if it.media!="mp4" else "校验中"}.get(it.status,it.status)
              if it.media else it.status),
         )
         for c, v in enumerate(vals):
@@ -1420,12 +1430,36 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.bridge.external_added.emit(payload, fut)
         return fut.result(timeout=10)
 
-    def _external_video(self, url: str, request_id: str, kind: str) -> tuple[int, dict]:
+    def _external_qualities(self, url, kind):
+        fut = Future()
+        self.bridge.probe_requested.emit(url, kind, fut)
+        try:
+            job = fut.result(timeout=2)
+        except TimeoutError:
+            fut.cancel()
+            raise
+        try:
+            return job.result(timeout=11)
+        except TimeoutError:
+            job.cancel()
+            raise
+
+    def _on_probe_request(self, url, kind, fut):
+        if not fut.set_running_or_notify_cancel():
+            return
+        try:
+            if self._closing:
+                raise RuntimeError("desktop closing")
+            fut.set_result(self.runner.submit(media.probe_qualities(url, kind, self.selected_proxy())))
+        except Exception as exc:
+            fut.set_exception(exc)
+
+    def _external_video(self, url: str, request_id: str, kind: str, quality="", selection=None) -> tuple[int, dict]:
         # The HTTP thread never touches Qt widgets or performs network downloads.
         if self._closing:
             return 503, {"error": "desktop-closing"}
         fut: Future = Future()
-        self.bridge.video_requested.emit(url, kind, fut)
+        self.bridge.video_requested.emit(url, kind, quality, selection, fut)
         try:
             return fut.result(timeout=2)
         except TimeoutError:
@@ -1437,7 +1471,7 @@ class MainWindow(RecoveryControls, QMainWindow):
             except TimeoutError:
                 return 504, {"error": "video-queue-timeout"}
 
-    def _on_video_request(self, url, kind, fut: Future) -> None:
+    def _on_video_request(self, url, kind, quality, selection, fut: Future) -> None:
         if not fut.set_running_or_notify_cancel():
             return
         if self._closing:
@@ -1445,6 +1479,8 @@ class MainWindow(RecoveryControls, QMainWindow):
             return
         try:
             item = self._incoming(url, self.selected_proxy(), kind)
+            item.preferred_quality = quality
+            item.bili_selection = selection
             _, duplicate = self._enqueue(item)
             fut.set_result((202, {"accepted": True, "duplicate": duplicate}))
         except Exception:
@@ -1452,7 +1488,8 @@ class MainWindow(RecoveryControls, QMainWindow):
 
     def _enqueue(self, item):
         for row, old in enumerate(self.items):
-            if batch.key(old.url)==batch.key(item.url) and old.status in recovery.ACTIVE + recovery.WAITING + ("排队","已暂停"):
+            if (batch.key(old.url)==batch.key(item.url) and old.preferred_quality == item.preferred_quality
+                    and old.status in recovery.ACTIVE + recovery.WAITING + ("排队","已暂停")):
                 return row + 1, True
         self.items.append(item)
         if not self._save_queue():
@@ -1614,7 +1651,11 @@ class MainWindow(RecoveryControls, QMainWindow):
         if item.media:
             item.done = item.total = 0
             item.fraction, item.media_note = 0.0, "正在解析视频"
-            task = media.MediaTask(item,limiter,lambda *values:self.bridge.media_progress.emit(item,values))
+            task = media.MediaTask(
+                item, limiter,
+                lambda *values: self.bridge.media_progress.emit(item, values),
+                lambda labels: self.quality_picker.choose(item, labels),
+            )
         else:
             task = Task(
                 detect_media=media.detect if not item.ticket and not item.checksum else None,
@@ -1706,6 +1747,8 @@ class MainWindow(RecoveryControls, QMainWindow):
         it = item
         it.status = status
         it.error = err
+        if status in ("完成", "已取消"):
+            it.bili_selection = None
         if it.task is not None and it.task.size:
             it.total = it.task.size
             it.done = it.task.done_bytes
@@ -1916,6 +1959,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self._visual_sort_timer.stop()
         self.network_timer.stop()
         self._closing = True
+        self.quality_picker.shutdown()
         self.handoff_gate.close()
         # Pause downloads before the HTTP listener's blocking shutdown.
         for it in self.items:

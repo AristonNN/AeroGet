@@ -26,6 +26,18 @@ def public_query(value):
     )
 
 
+def quality_index(labels, preferred):
+    # Track ordering and expiring URLs may change between hover and click.
+    if preferred in labels:
+        return labels.index(preferred)
+    height = preferred.split(" · ")[0]
+    if height.endswith("p"):
+        for i, label in enumerate(labels):
+            if label.split(" · ")[0] == height:
+                return i
+    raise ValueError("所选画质已不可用，请刷新播放器后重新选择。")
+
+
 def media_address(value, kind=None):
     if kind=="bili":
         from .bilibili import page_url

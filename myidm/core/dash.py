@@ -7,12 +7,13 @@ import math
 import os
 import re
 import tempfile
+from contextlib import AsyncExitStack, asynccontextmanager
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin
 
-from . import proxy as routes
+from . import net, proxy as routes
 from .hls_download import (
     DOWNLOAD_TIMEOUT,
     MANIFEST_TIMEOUT,
@@ -38,6 +39,28 @@ class Track:
     urls: tuple[str, ...]
     bandwidth: int
     height: int
+    mirrors: tuple[str, ...] = ()
+
+
+@asynccontextmanager
+async def _track_response(address, route, mirrors, **kwargs):
+    # Try another server only before any bytes have been written. Never switch
+    # proxy, representation, or retry a refusal of access.
+    async with AsyncExitStack() as stack:
+        for index, url in enumerate((address, *mirrors)):
+            try:
+                response = await stack.enter_async_context(_response(url, route, **kwargs))
+                break
+            except net.HttpError as exc:
+                if index == len(mirrors) or exc.status not in (404, 502, 503, 504):
+                    raise
+            except routes.Unavailable:
+                raise
+            except (ConnectionError, TimeoutError):
+                if index == len(mirrors):
+                    raise
+            route.check()
+        yield response
 
 
 def number(raw, minimum=0, limit=10**15):
@@ -202,25 +225,35 @@ def parse_mpd(raw, base):
     return videos, max(tracks["audio"], key=lambda x: x.bandwidth), duration
 
 
-async def download_dash(url, dest, *, proxy=None, on_progress=None, local_remux=None, choose=None, bilibili=False):
+async def resolve_tracks(url, base, bilibili=False, selection=None):
+    if bilibili:
+        from .bilibili import resolve
+        return await resolve(url, base, selection) if selection is not None else await resolve(url, base)
+    else:
+        route = _CheckedRoute(base, url)
+        async with _response(
+            _absolute(url), route, limit=MAX_MANIFEST_BYTES, timeout=MANIFEST_TIMEOUT,
+            complete=False, dash=True, stage="DASH 清单",
+        ) as (final, stream):
+            raw = b"".join([part async for part in stream])
+        videos, audio, duration = await asyncio.to_thread(parse_mpd, raw, final)
+    return route, (videos, audio, duration)
+
+
+async def download_dash(url, dest, *, proxy=None, on_progress=None, local_remux=None, choose=None,
+                        bilibili=False, preferred="", selection=None):
     dest = Path(dest)
     if not isinstance(local_remux, Remuxer) or dest.suffix.lower() != ".mp4":
         raise DashError("请从配套入口启动，DASH 需要通过校验的 FFmpeg。")
     exe = await asyncio.to_thread(local_remux.checked_exe)
     base = proxy if isinstance(proxy, routes.Route) else routes.Route(proxy)
     async with asyncio.timeout(DOWNLOAD_TIMEOUT):
-        if bilibili:
-            from .bilibili import resolve
-            route, (videos, audio, duration) = await resolve(url, base)
+        route, (videos, audio, duration) = await resolve_tracks(url, base, bilibili, selection)
+        if preferred:
+            from .media_url import quality_index
+            index = quality_index([v.label for v in videos], preferred)
         else:
-            route = _CheckedRoute(base, url)
-            async with _response(
-                _absolute(url), route, limit=MAX_MANIFEST_BYTES, timeout=MANIFEST_TIMEOUT,
-                complete=False, dash=True, stage="DASH 清单",
-            ) as (final, stream):
-                raw = b"".join([part async for part in stream])
-            videos, audio, duration = await asyncio.to_thread(parse_mpd, raw, final)
-        index = await choose([v.label for v in videos]) if len(videos) > 1 and choose else 0
+            index = await choose([v.label for v in videos]) if len(videos) > 1 and choose else 0
         selected = videos[index]
         total = len(selected.urls) + len(audio.urls)
         written = done = 0
@@ -234,9 +267,10 @@ async def download_dash(url, dest, *, proxy=None, on_progress=None, local_remux=
                     for address in track.urls:
                         parts = len(track.urls) > 1
                         limit = min(MAX_BYTES - written, MAX_SEGMENT_BYTES if parts else MAX_BYTES)
-                        async with _response(
+                        async with _track_response(
                             address,
                             route,
+                            track.mirrors,
                             limit=limit,
                             timeout=SEGMENT_TIMEOUT if parts else DOWNLOAD_TIMEOUT,
                             complete=True, meter=on_progress,
