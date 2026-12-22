@@ -1,6 +1,7 @@
 """AeroGet 0.4 · Qt 原生矢量图标、配色、队列单元格与最近一分钟的实时曲线。"""
 
 from collections import deque
+from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QPointF, QRectF, Qt
 from PySide6.QtGui import (
@@ -16,22 +17,22 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QWidget
 
 DARK = dict(
-    bg="#10141E",
-    side="#161C28",
-    panel="#191F2D",
-    field="#101621",
-    border="#2B3445",
-    muted="#9BAAC1",
-    text="#EDF2FA",
-    hover="#222C3D",
-    accent="#73ACFF",
-    select="#203657",
-    blue="#3578F6",
-    green="#44D6AE",
-    orange="#F5B86B",
+    bg="#131317",
+    side="#0E0E11",
+    panel="#17171C",
+    field="#1D1D22",
+    border="#303036",
+    muted="#ACACB5",
+    text="#F5F5F7",
+    hover="#222227",
+    accent="#83C6FF",
+    select="#242429",
+    blue="#70B9FB",
+    green="#46D596",
+    orange="#EBB374",
     red="#FF8992",
-    track="#323D51",
-    muted2="#74849D",
+    track="#35353D",
+    muted2="#858590",
 )
 LIGHT = dict(
     bg="#F3F6FB",
@@ -105,12 +106,12 @@ def style(c):
     rules = """
     QWidget { color: @text; font-family: 'Microsoft YaHei UI'; font-size: 13px; }
     QWidget#base, QDialog, QMessageBox { background: @bg; }
-    QWidget#rail { background: @side; border-right: 1px solid @border; }
+    QWidget#rail { background: @side; border-right: 1px solid @divider; }
     QFrame#card { background: @panel; border: 1px solid @border; border-radius: 13px; }
     QFrame#line { background: @border; max-width:1px; }
     QLabel {background: transparent; border: 0; }
     QLabel#brand {font-family:'Segoe UI'; font-weight: 700; font-size: 23px;}
-    QLabel#title {font-size: 21px; font-weight: 700;}
+    QLabel#title {font-size: 24px; font-weight: 500;}
     QLabel#speed {font-family: 'Segoe UI'; font-weight: 600; font-size: 32px;}
     QLabel#number {font-family: 'Segoe UI'; font-weight: 600; font-size: 23px;}
     QLabel#muted {color: @muted; font-size:12px;}
@@ -118,19 +119,30 @@ def style(c):
     QLabel#caption {color:@muted; font-size:12px; font-weight:600;}
     QLabel#smallblue {color: @accent; font-size:12px; font-weight:600;}
     QLabel#strong {font-size:15px; font-weight:600;}
-    QLabel#version {font-family:'Segoe UI'; font-size:11px; color:@accent; background:@select; border-radius:5px; padding:2px 5px;}
-    QComboBox,QLineEdit,QSpinBox {background:@field; border:1px solid @border; border-radius:8px;padding:6px 10px;min-height:20px;selection-background-color:@blue; selection-color:white;}
+    QLabel#version {font-family:'Segoe UI'; font-size:12px; color:@muted;}
+    QComboBox,QLineEdit,QSpinBox {background:@field; border:1px solid @border; border-radius:8px;padding:6px 10px;min-height:20px;selection-background-color:#235FC7; selection-color:white;}
+    QFrame#navMark {background:@accent; border-radius:1px;}
+    QFrame#divider {background:@divider;}
+    QFrame#identity {background:@panel; border:1px solid @border; border-radius:11px;}
+    QWidget#settingsPage, QScrollArea#settingsScroll {background:@bg; border:0;}
+    QLabel#rowTitle {font-size:15px; color:@text;}
+    QLineEdit#search {background:@panel; padding-left:6px; min-height:23px;}
+    QComboBox {padding-right:26px;}
+    QComboBox::drop-down {subcontrol-origin:border; subcontrol-position:center right; border:none; width:28px;}
+    QComboBox::down-arrow {image:url("@chevron");width:12px;height:12px;}
     QComboBox:hover, QComboBox:focus {border-color:@accent;}
     QComboBox QAbstractItemView {background:@panel;color:@text;selection-background-color:@select;selection-color:@accent;}
     QLineEdit#url {background: @panel; border-radius:10px; font-size:14px; padding-left:12px;}
+    QLineEdit#url, QPushButton[entry="true"] {min-height:26px;}
     QLineEdit:focus, QSpinBox:focus, QLineEdit#url:focus {border-color:@accent;}
     QPushButton {background:transparent;border:1px solid transparent;border-radius:8px;padding:6px 9px;color:@text;min-height:18px;}
     QPushButton:hover {background:@hover;}
     QPushButton:pressed {background:@select;}
     QPushButton:focus {border-color:@accent;}
     QPushButton:disabled {color:@muted2;}
-    QPushButton#nav { text-align:left; padding:9px 11px; font-size:14px; color:@muted; }
-    QPushButton#nav:checked {background:@select; color:@accent; font-weight:600;}
+    QPushButton#nav { text-align:left; padding:5px 14px; font-size:14px; border-radius:9px; color:@muted; }
+    QDialog QPushButton#nav {min-height:30px;}
+    QPushButton#nav:checked {background:@select; color:@text; font-weight:500;}
     QPushButton#primary {background:@blue;color:#FFFFFF;font-weight:600;padding:7px 18px;border-radius:9px;}
     QPushButton#primary:hover {background:#4888FF;}
     QPushButton#primary:pressed {background:#225FCC;}
@@ -159,6 +171,8 @@ def style(c):
     QPushButton#step {padding:0px; background:@field; color:@accent; font-family:'Segoe UI';font-size:17px; border:1px solid @border; border-radius:6px;}
     QPushButton#step:hover {background:@select;}
     """
+    rules = rules.replace("@chevron", (Path(__file__).parent / "assets" / "chevron.svg").as_posix())
+    rules = rules.replace("@divider", "#29292F" if c == DARK else c["border"])
     for name in sorted(c, key=len, reverse=True):
         rules = rules.replace("@" + name, c[name])
     return rules
@@ -227,14 +241,13 @@ class CellDelegate(QStyledItemDelegate):
             p.fillRect(rect, QColor(c["select"]))
         elif option.state & QStyle.State_MouseOver:
             p.fillRect(rect, QColor(c["hover"]))
-        p.setPen(QColor(c["border"]))
-        p.drawLine(rect.bottomLeft(), rect.bottomRight())
+        p.fillRect(rect.x(), rect.bottom(), rect.width(), 1, QColor("#27272D" if c == DARK else c["border"]))
         col = index.column()
         label = index.data() or ""
         value = index.data(Qt.UserRole)
         y = rect.center().y() + 0.5
         font = QFont(option.font)
-        font.setPixelSize(13)
+        font.setPixelSize(14)
         p.setFont(font)
         p.setPen(QColor(c["text"] if col in (0, 3) else c["muted"]))
         if col == 0:
@@ -261,10 +274,10 @@ class CellDelegate(QStyledItemDelegate):
             width = max(1, rect.width() - 72)
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(c["track"]))
-            p.drawRoundedRect(QRectF(x, y - 3, width, 6), 3, 3)
+            p.drawRoundedRect(QRectF(x, y - 2.5, width, 5), 3, 3)
             if f:
                 p.setBrush(QColor(c["green" if f >= 1 else "blue"]))
-                p.drawRoundedRect(QRectF(x, y - 3, max(f * width, 3), 6), 3, 3)
+                p.drawRoundedRect(QRectF(x, y - 2.5, max(f * width, 3), 5), 3, 3)
             p.setPen(QColor(c["text"]))
             p.drawText(
                 rect.adjusted(0, 0, -10, 0),

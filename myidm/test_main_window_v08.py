@@ -48,6 +48,47 @@ class MainWindowV08(unittest.TestCase):
         self.assertIs(observed[0][1], SpeedChart)
         self.assertIn("v1.3.0", observed[0][2])
 
+    def test_settings_search_navigation_and_switch(self):
+        w = ui.MainWindow()
+        self.addCleanup(w.close)
+        panel = w.options
+        panel.show()
+        self.app.processEvents()
+        self.assertTrue(w.cb_cat.isVisible())
+        self.assertFalse(w.sp_tasks.isVisible())
+        QTest.mouseClick(w.cb_cat, Qt.LeftButton)
+        self.assertTrue(w.cb_cat.isChecked())
+        panel.buttons[1].click()
+        self.assertTrue(w.sp_tasks.isVisible())
+        self.assertFalse(w.e_dir.isVisible())
+        panel.search.setText("sha-256")
+        self.assertTrue(w.e_checksum.isVisible())
+        self.assertFalse(w.sp_tasks.isVisible())
+        panel.search.setText("no such setting")
+        self.assertTrue(panel.empty.isVisible())
+        panel.buttons[0].click()
+        self.assertEqual(panel.search.text(), "")
+        self.assertTrue(w.cb_cat.isChecked())
+        for mode in ("http", "socks5", "direct"):
+            w.proxy_mode.setCurrentIndex(w.proxy_mode.findData(mode))
+            self.assertEqual(w.e_proxy.isVisible(), mode != "direct")
+            self.assertEqual(w.proxy_warning.isVisible(), mode != "direct")
+        panel.close()
+
+    def test_compact_toolbar_and_theme_sync(self):
+        w = ui.MainWindow()
+        self.addCleanup(w.close)
+        w.show()
+        for width, caption in ((920, ""), (1220, "详情")):
+            w.resize(width, 650)
+            self.app.processEvents()
+            self.assertEqual(w.btn_detail.text(), caption)
+            self.assertTrue(w.btn_detail.accessibleName())
+        for mode in ("dark", "light", "system"):
+            w.appearance.set_mode(mode)
+            self.assertEqual(w.theme_choice.currentData(), mode)
+        self.assertFalse(w.items)
+
     def test_sort_and_filter_do_not_mutate_queue_or_target_wrong_file(self):
         w = ui.MainWindow()
         self.addCleanup(w.close)

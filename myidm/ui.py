@@ -35,12 +35,10 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
-    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -59,7 +57,8 @@ from PySide6.QtWidgets import (
 )
 
 from . import batch, handoff
-from .appearance import ThemeController, appearance_stylesheet
+from .settings_panel import SettingsPanel, Switch, mark_navigation
+from .appearance import LABELS, ThemeController, appearance_stylesheet
 from . import media_ui as media
 from .quality import QualityPicker
 from .speed_panel import SegmentPanel, SpeedChart
@@ -300,6 +299,9 @@ class MainWindow(RecoveryControls, QMainWindow):
                 tint = "accent" if btn.isChecked() else "muted"
             btn.setIcon(QIcon(self.icon_pix(symbol, tint)))
         self.find_action.setIcon(QIcon(self.icon_pix("search")))
+        self.theme_choice.setCurrentIndex(self.theme_choice.findData(self.appearance.mode))
+        self.options.refresh_theme()
+        self._fit_navigation()
         self.link_action.setIcon(QIcon(self.icon_pix("link", "accent")))
         self.empty_icon.setPixmap(self.icon_pix("download", "accent", 42))
         self.graph.update()
@@ -328,9 +330,9 @@ class MainWindow(RecoveryControls, QMainWindow):
 
         rail = QWidget()
         rail.setObjectName("rail")
-        rail.setFixedWidth(192)
+        rail.setFixedWidth(210)
         left = QVBoxLayout(rail)
-        left.setContentsMargins(14, 18, 14, 12)
+        left.setContentsMargins(16, 23, 16, 14)
         left.setSpacing(3)
         logo = QHBoxLayout()
         logo.setContentsMargins(6, 0, 1, 0)
@@ -342,8 +344,16 @@ class MainWindow(RecoveryControls, QMainWindow):
         logo.addStretch()
         left.addLayout(logo)
         left.addSpacing(14)
-        left.addWidget(self._label("  下载管理", "caption"))
-        left.addSpacing(3)
+        self.search = QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText("搜索文件名   Ctrl+F")
+        self.search.setObjectName("search")
+        self.search.setMaximumWidth(300)
+        self.search.setAccessibleName("搜索文件名")
+        self.find_action = self.search.addAction(QIcon(), QLineEdit.LeadingPosition)
+        self.search.textChanged.connect(self.filter_all)
+        left.addWidget(self.search)
+        left.addSpacing(10)
         self.nav = []
         self.badges = []
         self.section = 0
@@ -364,6 +374,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 btn.setToolTip("链接失效、版本变化、失败或已取消的任务")
             box = QHBoxLayout(btn)
             box.setContentsMargins(0, 0, 14, 0)
+            mark_navigation(btn, box)
             box.addStretch()
             count = self._label("0", "muted")
             count.setAttribute(Qt.WA_TransparentForMouseEvents)
@@ -380,32 +391,26 @@ class MainWindow(RecoveryControls, QMainWindow):
             b.setFixedHeight(36)
             left.addWidget(b)
         left.addSpacing(10)
-        foot = QHBoxLayout()
-        foot.setContentsMargins(11, 0, 10, 0)
+        identity = QFrame()
+        identity.setObjectName("identity")
+        foot = QHBoxLayout(identity)
+        foot.setContentsMargins(12, 5, 6, 5)
+        foot.addWidget(self._label("AeroGet", "rowTitle"))
         foot.addWidget(self._label("v1.3.0", "version"))
         foot.addStretch()
         self.btn_theme = self._btn("", "sun", self.toggle_theme, tip="切换主题")
         foot.addWidget(self.btn_theme)
-        left.addLayout(foot)
+        left.addWidget(identity)
         layout.addWidget(rail)
 
         body = QVBoxLayout()
-        body.setContentsMargins(24, 20, 24, 12)
-        body.setSpacing(12)
+        body.setContentsMargins(28, 22, 28, 12)
+        body.setSpacing(15)
         layout.addLayout(body, 1)
         top = QHBoxLayout()
         self.heading = self._label("全部任务", "title")
         top.addWidget(self.heading)
         top.addStretch()
-        self.search = QLineEdit()
-        self.search.setClearButtonEnabled(True)
-        self.search.setPlaceholderText("搜索文件名    Ctrl+F")
-        self.search.setMinimumWidth(176)
-        self.search.setMaximumWidth(300)
-        self.search.setAccessibleName("搜索文件名")
-        self.find_action = self.search.addAction(QIcon(), QLineEdit.LeadingPosition)
-        self.search.textChanged.connect(self.filter_all)
-        top.addWidget(self.search)
         body.addLayout(top)
         summary = QFrame()
         summary.setObjectName("card")
@@ -485,7 +490,8 @@ class MainWindow(RecoveryControls, QMainWindow):
         )
         self.btn_add = self._btn(" 添加下载", "add", self.do_add, "primary", "添加下载", "#FFFFFF")
         for w in (self.e_url, self.btn_paste, self.btn_batch, self.btn_add):
-            w.setFixedHeight(44)
+            w.setProperty("entry", True)
+            w.setFixedHeight(42)
             entry.addWidget(w, 1 if w is self.e_url else 0)
         body.addLayout(entry)
 
@@ -524,7 +530,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         toolbar.addWidget(self.btn_open_task)
         queue.addLayout(toolbar)
         filters = QHBoxLayout()
-        filters.setContentsMargins(14, 0, 14, 8)
+        filters.setContentsMargins(0, 0, 0, 0)
         filters.setSpacing(8)
         self.type_filter = QComboBox()
         self.type_filter.setObjectName("task-type-filter")
@@ -550,11 +556,11 @@ class MainWindow(RecoveryControls, QMainWindow):
             filters.addWidget(label)
             combo.setMinimumHeight(32)
             filters.addWidget(combo)
-        filters.addStretch()
         self.visible_tasks = self._label("显示 0 项", "muted")
         self.visible_tasks.setAccessibleName("当前显示任务数量")
-        filters.addWidget(self.visible_tasks)
-        queue.addLayout(filters)
+        top.insertSpacing(1, 7)
+        top.insertWidget(2, self.visible_tasks)
+        top.addLayout(filters)
         self.table = QTableWidget(0, 6)
         self.table.setSortingEnabled(False)
         self._visual_sort_timer = QTimer(self)
@@ -567,7 +573,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.table.model().rowsRemoved.connect(self._queue_visual_sort)
         self.table.setHorizontalHeaderLabels(["  文件名称", "大小", "下载进度", "速度", "剩余时间", "状态"])
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(54)
+        self.table.verticalHeader().setDefaultSectionSize(57)
         self.table.setAccessibleName("下载任务表")
         self.table.setShowGrid(False)
         self.table.setMouseTracking(True)
@@ -642,18 +648,39 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.update_buttons()
         self.e_url.setFocus()
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not hasattr(self, "workspace_scroll"):
+            return
+        self._fit_navigation()
+        compact = self.width() < 1080
+        if compact == getattr(self, "_compact", None):
+            return
+        self._compact = compact
+        self.e_url.setPlaceholderText("粘贴链接或 BV 号，按 Enter 下载" if compact else
+                                      "粘贴文件链接、视频链接或 BV 号，按 Enter 下载")
+        for btn, caption in ((self.btn_more, "恢复操作"), (self.btn_detail, "详情"),
+                             (self.btn_open_task, "定位文件")):
+            btn.setText("" if compact else caption)
+        for col, normal, narrow in ((1, 98, 87), (2, 174, 130), (3, 116, 95), (4, 92, 75)):
+            self.table.setColumnWidth(col, narrow if compact else normal)
+
+    def _fit_navigation(self):
+        height = max(32, min(43, (self.height() - 235) // 10))
+        for btn in (*self.nav, self.btn_browser, self.btn_log, self.btn_restore, self.btn_config):
+            btn.setFixedHeight(height)
+
     def _make_options(self):
-        self.options = QDialog(self)
-        self.options.setWindowTitle("下载设置")
-        self.options.resize(660, 530)
-        box = QVBoxLayout(self.options)
-        box.setSpacing(15)
-        box.setContentsMargins(24, 22, 24, 22)
-        box.addWidget(self._label("下载设置", "title"))
-        form = QGridLayout()
-        form.setHorizontalSpacing(14)
-        form.setVerticalSpacing(12)
-        box.addLayout(form)
+        panel = self.options = SettingsPanel(self)
+        general = panel.group(0, "外观", "深色 浅色 跟随系统")
+        self.theme_choice = QComboBox()
+        for mode, label in LABELS.items():
+            self.theme_choice.addItem(label, mode)
+        self.theme_choice.setMinimumWidth(164)
+        self.theme_choice.setCurrentIndex(self.theme_choice.findData(self.appearance.mode))
+        self.theme_choice.activated.connect(lambda _: self.appearance.set_mode(self.theme_choice.currentData()))
+        panel.row(general, "主题", "选择桌面端的显示风格", self.theme_choice)
+        files = panel.group(0, "文件保存", "路径 目录 文件夹")
         self.e_dir = QLineEdit()
         self.e_proxy = QLineEdit()
         self.e_proxy.setPlaceholderText("主机:端口，例如 127.0.0.1:7890")
@@ -668,89 +695,84 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.route_note.setWordWrap(True)
         self.proxy_mode.currentIndexChanged.connect(self._mode_changed)
         self.e_proxy.textChanged.connect(self._mode_changed)
+        self.proxy_warning = self._label("代理账号密码随任务明文保存在本机队列中。", "muted")
         self._mode_changed()
         self.network_timer = QTimer(self)
         self._waiting_settings = None
         self.network_timer.timeout.connect(self._network_tick)
         self.network_timer.start(1000)
         pick = self._btn("浏览", "folder", self.do_pick_dir, "secondary")
-        form.addWidget(QLabel("保存到"), 0, 0)
-        form.addWidget(self.e_dir, 0, 1, 1, 3)
-        form.addWidget(pick, 0, 4)
-        form.addWidget(QLabel("新任务网络"), 1, 0)
-        form.addWidget(self.proxy_mode, 1, 1)
-        form.addWidget(self.e_proxy, 1, 2, 1, 3)
-        form.addWidget(self.route_note, 2, 1, 1, 4)
+        pick.setAutoDefault(False)
+        panel.row(files, "保存位置", "", self.e_dir, pick)
+        self.cb_cat = Switch("按文件类型自动分类")
+        panel.row(files, "自动分类", "按文件类型保存到对应的子文件夹", self.cb_cat)
+        network = panel.group(0, "网络", "代理 直连 HTTP SOCKS5 系统 FlClash")
+        self.proxy_mode.setMinimumWidth(164)
+        panel.row(network, "新任务网络", "仅影响之后添加的任务", self.e_proxy, self.proxy_mode)
+        network.addWidget(self.route_note)
+        network.addSpacing(14)
+        network.addWidget(self.proxy_warning)
+        network.addSpacing(6)
+        parallel = panel.group(1, "并发下载", "线程 分段 速度")
         self.sp_conns = QSpinBox()
         self.sp_tasks = QSpinBox()
         self.sp_limit = QSpinBox()
         self.sp_task_limit = QSpinBox()
         self.sp_conns.setToolTip("每个任务的并发上限。实际连接数由下载引擎动态调整。")
-        for index, (label, w, minimum, maximum, value) in enumerate(
-            (
-                ("连接上限", self.sp_conns, 1, 32, 32),
-                ("同时任务", self.sp_tasks, 1, 20, 5),
-                ("全局限速", self.sp_limit, 0, 10_000_000, 0),
-                ("单任务限速", self.sp_task_limit, 0, 10_000_000, 0),
-            )
+        for label, detail, w, minimum, maximum, value in (
+            ("连接上限", "每个任务的最大连接数，下载时动态调整", self.sp_conns, 1, 32, 32),
+            ("同时任务", "达到上限后，其他任务进入队列等待", self.sp_tasks, 1, 20, 5),
+            ("全局限速", "所有下载任务共用的速度上限", self.sp_limit, 0, 10_000_000, 0),
+            ("单任务限速", "分别限制每个新任务的下载速度", self.sp_task_limit, 0, 10_000_000, 0),
         ):
             w.setRange(minimum, maximum)
             w.setValue(value)
             if minimum == 0:
                 w.setSpecialValueText("不限速")
                 w.setSuffix(" KB/s")
-            r, col = 3 + index // 2, (index % 2) * 2
-            form.addWidget(QLabel(label), r, col)
             w.setButtonSymbols(QSpinBox.NoButtons)
             w.setAlignment(Qt.AlignCenter)
-            controls = QHBoxLayout()
+            w.setAccessibleName(label)
+            group = QWidget()
+            group.setFixedWidth(206)
+            controls = QHBoxLayout(group)
+            controls.setContentsMargins(0, 0, 0, 0)
             controls.setSpacing(4)
             for symbol, handler in (("−", w.stepDown), ("+", w.stepUp)):
                 step = QPushButton(symbol)
                 step.setObjectName("step")
                 step.setFixedSize(28, 34)
+                step.setAccessibleName(label + symbol)
                 step.setAutoRepeat(True)
                 step.setAutoDefault(False)
                 step.clicked.connect(handler)
                 controls.addWidget(step)
                 if symbol == "−":
                     controls.addWidget(w, 1)
-            form.addLayout(controls, r, col + 1, 1, 2 if col else 1)
+            if w is self.sp_limit:
+                parallel = panel.group(1, "带宽限制", "限速 速度 KB/s")
+            panel.row(parallel, label, detail, group)
         self.sp_limit.valueChanged.connect(self._on_limit_changed)
-        self.cb_cat = QCheckBox("按文件类型自动分类")
-        form.addWidget(self.cb_cat, 5, 1, 1, 4)
-        box.addWidget(self._label("新任务的请求头与校验", "strong"))
-        extra = QGridLayout()
+        request = panel.group(2, "新任务请求头", "Header")
         self.e_cookie, self.e_referer, self.e_ua, self.e_headers, self.e_checksum = (
             QLineEdit() for _ in range(5)
         )
         self.e_cookie.setEchoMode(QLineEdit.Password)
         self.e_headers.setEchoMode(QLineEdit.PasswordEchoOnEdit)
-        for i, (edit, tip) in enumerate(
-            (
-                (self.e_cookie, "Cookie"),
-                (self.e_referer, "Referer"),
-                (self.e_ua, "User-Agent"),
-                (self.e_headers, "其他请求头  Key: Value"),
-                (self.e_checksum, "SHA-256 或 MD5 校验值"),
-            )
+        for title, edit, tip in (
+            ("Cookie", self.e_cookie, "可选"),
+            ("Referer", self.e_referer, "来源页面地址"),
+            ("User-Agent", self.e_ua, "可选"),
+            ("其他请求头", self.e_headers, "Key: Value"),
+            ("文件校验", self.e_checksum, "SHA-256 或 MD5 校验值"),
         ):
+            if edit is self.e_checksum:
+                request.addWidget(self._label("请求头随任务明文保存在本机队列中，请谨慎填写。", "muted"))
+                request.addSpacing(12)
+                request = panel.group(2, "完整性", "SHA-256 MD5 哈希")
             edit.setPlaceholderText(tip)
-            extra.addWidget(edit, i // 2, i % 2, 1, 2 if i == 4 else 1)
-        box.addLayout(extra)
-        note = self._label("自动记住网络模式。请求头和代理账号密码随任务明文保存在本机队列中。", "muted")
-        note.setWordWrap(True)
-        box.addWidget(note)
-        row = QHBoxLayout()
-        restore = self._btn("稳定性与恢复", "retry", self.show_recovery, "secondary")
-        row.addWidget(restore)
-        row.addWidget(self._label("其他设置对本次运行生效", "muted"))
-        row.addStretch()
-        done = QPushButton("完成")
-        done.setObjectName("primary")
-        done.clicked.connect(self.options.accept)
-        row.addWidget(done)
-        box.addLayout(row)
+            panel.row(request, title, "", edit)
+        panel.select(0)
 
     def selected_proxy(self):
         return routes.selection(self.proxy_mode.currentData(), self.e_proxy.text())
@@ -759,6 +781,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         mode = self.proxy_mode.currentData()
         manual = mode in ("http", "socks5")
         self.e_proxy.setVisible(manual)
+        self.proxy_warning.setVisible(manual)
         address = self.e_proxy.text().strip()
         self.prefs.setValue("network/mode", mode)
         self.e_proxy.setEchoMode(QLineEdit.PasswordEchoOnEdit if "@" in address else QLineEdit.Normal)
@@ -797,7 +820,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         try:
             value = self.selected_proxy()
             if value is None:
-                text = "直接连接下载站点。更改此设置不影响已有任务。"
+                text = "直接连接下载站点，不使用代理。"
             elif value == routes.SYSTEM:
                 try:
                     settings = routes.windows_settings()

@@ -136,7 +136,7 @@ class SpeedChart(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        colors = getattr(self.parentWidget(), "colors", {})
+        colors = getattr(self.window(), "colors", {})
         edge = QColor(colors.get("border", self.palette().mid().color()))
         ink = QColor(colors.get("accent", self.palette().highlight().color()))
         area_color = QColor(colors.get("blue", ink))
