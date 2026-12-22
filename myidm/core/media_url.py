@@ -40,7 +40,7 @@ def quality_index(labels, preferred):
 
 def media_address(value, kind=None):
     if kind=="bili":
-        from .bilibili import page_url
+        from .page_url import page_url
         try:
             return isinstance(value,str) and 0<len(value)<180 and page_url(value)==value
         except ValueError:

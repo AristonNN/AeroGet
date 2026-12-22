@@ -279,11 +279,11 @@ class HandoffTests(Desktop):
         class Relay(Files):
             def do_GET(req):
                 req.path = urlsplit(req.path).path
-                req.server.hits += 1
+                req.server.hits.append(req.headers["Range"])
                 super().do_GET()
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Relay)
-        server.hits = 0
+        server.hits = []
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
@@ -302,7 +302,7 @@ class HandoffTests(Desktop):
             get.side_effect = restarting
             self.stage()
             self.assertTrue(offline.is_set())
-            self.assertGreaterEqual(server.hits, 3)
+            self.assertEqual(server.hits, ["bytes=0-0", f"bytes=0-{len(contents('/file-0.zip'))-1}"])
             self.assertEqual(self.request("start")[0], 200)
             self.assertEqual(self.win.items[0].dest.read_bytes(), contents("/file-0.zip"))
 

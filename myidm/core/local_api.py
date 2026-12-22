@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
-API_VERSION = "1.2.0"
+API_VERSION = "1.3.0"
 MAX_BODY = 16 * 1024
 VIDEO_CAPABILITY = "hls-download-v1"
 VIDEO_MP4_CAPABILITY = "clear-video-mp4-v1"

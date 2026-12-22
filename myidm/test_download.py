@@ -43,6 +43,8 @@ class DownloadTests(unittest.IsolatedAsyncioTestCase):
                 a, b = map(int, m.groups()) if m else (0, len(self.data) - 1)
                 self.calls.append((a, b))
                 mode = self.mode
+                if mode != "unclamped":
+                    b = min(b, len(self.data) - 1)
                 if mode == "redirect" and req.startswith(b"GET /test.bin "):
                     w.write(b"HTTP/1.1 302 Found\r\nLocation: /real.bin\r\nContent-Length: 0\r\n\r\n")
                     return
@@ -64,7 +66,8 @@ class DownloadTests(unittest.IsolatedAsyncioTestCase):
                 )
                 if mode == "eof":
                     framing = "Connection: close\r\n"
-                w.write((f'HTTP/1.1 {status}\r\n{content}{framing}ETag: "{tag}"\r\n\r\n').encode())
+                version = "1.0" if mode == "http10" else "1.1"
+                w.write((f'HTTP/{version} {status}\r\n{content}{framing}ETag: "{tag}"\r\n\r\n').encode())
                 for off in range(a, b + 1, 65536):
                     ch = self.data[off : min(b + 1, off + 65536)]
                     if chunked:
@@ -78,6 +81,10 @@ class DownloadTests(unittest.IsolatedAsyncioTestCase):
                     if mode in ("break", "plain-short") and off - a > 400000:
                         self.mode = "normal"
                         return
+                if mode == "http10":
+                    # Delay FIN until after a naive client would have reused the socket.
+                    await asyncio.sleep(.075)
+                    return
                 if chunked:
                     w.write(b"0\r\nX-Test: ok\r\n\r\n")
                 if mode == "eof":
@@ -119,6 +126,48 @@ class DownloadTests(unittest.IsolatedAsyncioTestCase):
     async def test_one_socket(self):
         await self.run_job(self.job(conns=1))
         self.assertEqual((self.links, len(self.calls)), (1, 2))
+
+    async def test_http10_close_without_header(self):
+        self.mode = "http10"
+        await self.run_job(self.job(fast_start=True, retries=1, conns=1))
+        self.assertEqual(self.links, 2)
+        self.assertEqual(self.calls, [(0, M-1), (M, len(DATA)-1)])
+
+    async def test_small_first_response(self):
+        for size in (1, 102400, 262144, M, M+1):
+            with self.subTest(size=size):
+                self.data = DATA[:size]
+                self.calls.clear()
+                path = await self.run_job(self.job(fast_start=True))
+                self.assertEqual(self.calls, [(0, M-1)] + ([(M, size-1)] if size > M else []))
+                path.unlink()
+
+    async def test_unclamped_probe_falls_back(self):
+        self.data = DATA[:100]
+        self.mode = "unclamped"
+        await self.run_job(self.job(fast_start=True))
+        self.assertEqual(self.calls, [(0, M-1), (0, 0), (0, 99)])
+
+    async def test_pool_and_worker_release(self):
+        pool = dl.LanePool(4)
+        tasks = [dl.Task(self.url, self.base / str(i) / "test.bin", fast_start=True, pool=pool) for i in range(4)]
+        await asyncio.gather(*(self.run_job(t) for t in tasks))
+        self.assertEqual(pool.demand, {})
+        self.assertFalse(pool.slots.locked())
+
+    def test_slow_lane_rescue_has_exact_ownership(self):
+        task = self.job()
+        task._desired = 3
+        task._lanes = {i: dl.Lane(dl.Segment(i*8*M+n, (i+1)*8*M-1), 0, i*8*M)
+                       for i,n in enumerate((M//4, 2*M, 2*M))}
+        self.assertFalse(task._rescue(.25, 6))
+        self.assertTrue(task._rescue(.6, 6))
+        self.assertEqual(task._desired, 6)
+        spans = [task._lanes[0].segment, *task._queue]
+        self.assertEqual(spans[0].start, M//4)
+        self.assertEqual(spans[-1].end, 8*M-1)
+        self.assertTrue(all(a.end+1==b.start for a,b in zip(spans, spans[1:])))
+        self.assertFalse(task._rescue(.8, 8))
 
     async def test_plain_reuses_get(self):
         self.mode = "plain"

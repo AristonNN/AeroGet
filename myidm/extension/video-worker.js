@@ -4,13 +4,13 @@ const CAP = "media-response-v2";
 async function connection(allowWake){
   const cfg = await getConfig();
   if (!cfg.verified || !Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535 || !cfg.token)
-    return {text:"请先使用1.2.0 桌面端的端口与 Token 配对；没有提交下载。"};
+    return {text:"请先使用1.3.0 桌面端的端口与 Token 配对；没有提交下载。"};
   try {
     const endpoint = "http://127.0.0.1:" + cfg.port;
     const hdr = {"X-AeroGet-Token":cfg.token};
     const data = await ensureDesktop(cfg,allowWake);
-    if (data.version!=="1.2.0" || !Array.isArray(data.capabilities) || !data.capabilities.includes(CAP))
-      return {text:"请配对 AeroGet 1.2.0 视频版。"};
+    if (data.version!=="1.3.0" || !Array.isArray(data.capabilities) || !data.capabilities.includes(CAP))
+      return {text:"请配对 AeroGet 1.3.0 视频版。"};
     return {ready:true,endpoint,hdr,qualityMenu:data.capabilities.includes("quality-menu-v1"),
       biliSelection:data.capabilities.includes("bili-selection-v1")};
   } catch (err) { return {text:err.message, offline:!allowWake}; }

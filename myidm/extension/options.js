@@ -20,7 +20,7 @@ async function load(){
   else status("已填的端口和 Token 尚未验证；请与桌面端核对后，点「验证并保存配对」。");
 }
 function readForm(){
-  if(!$port.value.trim())throw new Error("请填写AeroGet 1.2.0 桌面端「浏览器扩展」状态行的实际端口。只粘贴 Token 还不能配对。");
+  if(!$port.value.trim())throw new Error("请填写AeroGet 1.3.0 桌面端「浏览器扩展」状态行的实际端口。只粘贴 Token 还不能配对。");
   const port=Number($port.value);
   if(!Number.isInteger(port)||port<1||port>65535)throw new Error("端口必须是 1–65535 的整数。");
   const token=$token.value.trim();

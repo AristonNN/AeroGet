@@ -43,6 +43,7 @@ class Files(BaseHTTPRequestHandler):
     def do_GET(self):
         data = contents(self.path)
         a, b = map(int, re.search(r"bytes=(\d+)-(\d+)", self.headers["Range"]).groups())
+        b = min(b, len(data) - 1)
         self.send_response(206)
         self.send_header("Content-Length", str(b - a + 1))
         self.send_header("Content-Range", f"bytes {a}-{b}/{len(data)}")

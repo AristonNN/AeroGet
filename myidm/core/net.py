@@ -217,7 +217,7 @@ async def _read_headers(reader: asyncio.StreamReader) -> tuple[int, dict[str, st
     if not status_line:
         raise ConnectionError("连接被对端关闭")
     try:
-        _, code, *_ = status_line.split(" ", 2)
+        version, code, *_ = status_line.split(" ", 2)
         status = int(code)
     except ValueError as e:
         raise ConnectionError("服务器或代理返回了无效的 HTTP 状态行") from e
@@ -229,6 +229,11 @@ async def _read_headers(reader: asyncio.StreamReader) -> tuple[int, dict[str, st
         if ":" in line:
             k, v = line.split(":", 1)
             headers[k.strip().lower()] = v.strip()
+    # HTTP/1.0 does not promise another response unless keep-alive was
+    # negotiated. FIN can arrive after the last response byte is consumed.
+    tokens = {v.strip().lower() for v in headers.get("connection", "").split(",")}
+    if "close" in tokens or (version == "HTTP/1.0" and "keep-alive" not in tokens):
+        headers["connection"] = "close"
     return status, headers
 
 
@@ -392,8 +397,27 @@ class Conn:
         ):
             self.discard()
 
-    async def negotiate(self):
-        status, headers = await self.request((0, 0))
+    async def negotiate(self, prefix=0):
+        """A fresh desktop job can consume a bounded first response as file data."""
+        self.prefix_length = 0
+        end = max(0, prefix - 1)
+        status, headers = await self.request((0, end))
+        if end and status == 206:
+            match = _CONTENT_RANGE.fullmatch(headers.get("content-range", ""))
+            size = int(match[3]) if match and match[3].isdigit() else 0
+            if size and int(match[1]) == 0 and int(match[2]) == min(end, size - 1):
+                self.prefix_length = min(prefix, size)
+                check_range(headers, 0, self.prefix_length - 1, size)
+                return size, True, headers
+            # Some origins reject or fail to clamp ranges past EOF. Never use
+            # that response body, retry the conservative probe on a fresh socket.
+            if not match or int(match[1]) != 0 or not size or size > end:
+                raise RangeError("首段响应区间无效")
+            self.discard()
+            return await self.negotiate()
+        if end and status == 416 and headers.get("content-range") != "bytes */0":
+            self.discard()
+            return await self.negotiate()
         if status == 206:
             size = check_range(headers, 0, 0)
             async for _ in read_stream(self.reader, headers, 1):

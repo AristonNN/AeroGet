@@ -1,12 +1,16 @@
-# AeroGet 1.2.0 · Windows 视频与文件下载预览版
+# AeroGet 1.3.0 · Windows 视频与文件下载预览版
 
-## 在这台电脑上启动
+## 从 1.2.0 升级
 
-1. 双击 Start-AeroGet-1.2.0.cmd。启动器使用已安装的 Python、PySide6 和经过哈希校验的本机 FFmpeg，请保留命令行窗口。
+保留扩展所在目录。完全退出原桌面端再启动，在 edge://extensions 重新加载 AeroGet 并刷新原网页。无需重置配对。若移动了扩展目录，需要重新加载、配对并重新安装唤醒组件。
+
+## 在这台电脑上首次启动
+
+1. 双击 Start-AeroGet-1.3.0.cmd。启动器使用已安装的 Python、PySide6 和经过哈希校验的本机 FFmpeg，请保留命令行窗口。
 2. 在桌面端打开「浏览器扩展」查看端口，复制 Token。新版默认直连。要用 FlClash 时，先在 FlClash 开启系统代理，再在 AeroGet 中选择「跟随系统代理」。这里的代理端口与扩展配对端口用途不同。
 3. 在 Edge 的 edge://extensions 停用旧版 AeroGet。打开开发人员模式，选择「加载已解压的扩展」，指向这个包的 myidm\extension 目录。也可以使用一个独立的 Edge 配置。
 4. 打开扩展设置，填写新版桌面端显示的端口和 Token，点「验证并保存配对」。刷新原有网页，开始播放。
-5. 文件默认保存在 %LOCALAPPDATA%\AeroGet-1.2.0-Independent\Home\Downloads。新版队列和配对信息独立保存。请勿对外分享 Token、队列、日志和临时媒体地址。
+5. 文件默认保存在 %LOCALAPPDATA%\AeroGet-1.2.0-Independent\Home\Downloads。沿用 1.2.0 的配置目录、队列和配对信息。请勿对外分享 Token、队列、日志和临时媒体地址。
 
 ## 一个下载框和一张任务表
 

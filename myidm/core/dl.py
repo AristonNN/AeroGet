@@ -26,6 +26,27 @@ MIN_SPLIT = MIB
 Progress = Callable[[int, int, float], None]
 
 
+class LanePool:
+    """One desktop event loop shares a cap across direct and Edge range workers."""
+
+    def __init__(self, limit=32):
+        self.limit = limit
+        self.slots = asyncio.Semaphore(limit)
+        self.demand = {}
+
+    def share(self, key):
+        # Give short files their full, small demand before dividing the rest.
+        available = self.limit
+        pending = len(self.demand)
+        for owner, demand in sorted(self.demand.items(), key=lambda v: v[1]):
+            grant = min(demand, max(1, available // pending))
+            if owner == key:
+                return grant
+            available -= grant
+            pending -= 1
+        return 1
+
+
 class DownloadError(RuntimeError):
     pass
 
@@ -214,6 +235,8 @@ class Task:
     budget: rec.SpaceBudget = field(default_factory=rec.SpaceBudget)
     expected: dict | None = None
     detect_media: Optional[Callable] = None
+    fast_start: bool = False
+    pool: LanePool | None = None
     _index: rec.BlockIndex = field(default_factory=rec.BlockIndex)
     _last_space: float = 0
     _verified: bool = False
@@ -335,7 +358,15 @@ class Task:
         self._route = routes.Route(self.proxy)
         conn = net.Conn(self.url, proxy=self._route, headers=self.headers)
         try:
-            size, ranges, headers = await conn.negotiate()
+            prefix = 0
+            if (self.fast_start and not _is_reserved(self.dest)
+                    and not (self.limiter and self.limiter.rate)):
+                prefix = min(MIB, self.expected["size"]) if self.expected else MIB
+            size, ranges, headers = await conn.negotiate(prefix) if prefix else await conn.negotiate()
+            if prefix and conn.prefix_length and _is_reserved(self.dest):
+                # A competing job created a checkpoint while the request was in flight.
+                conn.discard()
+                size, ranges, headers = await conn.negotiate()
             rec.check_type(headers, self.dest, self.url)
             if self.detect_media and not self.expected and not self.part_path.exists() and not self.state_path.exists() and not rec.backup(self.state_path).exists():
                 self.detect_media(headers, conn.url)
@@ -498,7 +529,7 @@ class Task:
             seg = lane.segment
             elapsed = now - lane.began
             rate = (seg.start - lane.offset) / max(0.001, elapsed)
-            if lane.shared or seg.size < MIN_SPLIT or elapsed < 0.09:
+            if lane.shared or seg.size < MIN_SPLIT or elapsed < 0.35:
                 continue
             if speed and (rate * 2.5 >= speed or seg.size < rate * 0.40):
                 continue
@@ -515,13 +546,63 @@ class Task:
             return out
         return None
 
+    def _rescue(self, now, ceiling):
+        """Split one persistent outlier before the fast lanes go idle."""
+        if (self._queue or self._desired >= ceiling or self._errors
+                or (self.limiter and self.limiter.rate)):
+            return False
+        samples = []
+        for lane in self._lanes.values():
+            age = now - lane.began
+            if age >= .45:
+                samples.append(((lane.segment.start - lane.offset) / age, lane))
+        if len(samples) < 3:
+            return False
+        samples.sort(key=lambda pair: pair[0])
+        rate, slow = samples[0]
+        typical = samples[len(samples) // 2][0]
+        seg = slow.segment
+        if (slow.shared or seg.size < 2 * MIB or typical < 256 * 1024
+                or rate * 2.5 >= typical or seg.size < typical * .35):
+            return False
+        keep = max(128 * 1024, min(seg.size // 3, int(rate * .18)))
+        count = min(3, ceiling - self._desired, (seg.size - keep) // MIB)
+        if not count:
+            return False
+        start, end = seg.start + keep, seg.end
+        seg.end = start - 1
+        slow.shared = True
+        for i in range(count):
+            n = (end - start + 1) // (count - i)
+            self._queue.append(Segment(start, start + n - 1))
+            start += n
+        self._desired += count
+        self._log(f"慢连接分流 · 新增 {count} 路")
+        return True
+
+    async def _pieces(self, conn, start, end):
+        length = getattr(conn, "prefix_length", 0)
+        if length:
+            conn.prefix_length = 0
+            if start != 0 or length > end + 1:
+                conn.discard()
+            else:
+                self._route.check()
+                async for data in net.read_stream(conn.reader, self._response, length):
+                    yield data
+                conn.finish_response(self._response)
+                start = length
+        if start <= end:
+            async for data in conn.stream(start, end, total=self.size, validator=self.etag):
+                yield data
+
     async def _fetch(self, lane: Lane, conn: net.Conn) -> None:
         seg = lane.segment
         for attempt in range(max(1, self.retries)):
             self._requests += 1
             end = seg.end
             try:
-                async for piece in conn.stream(seg.start, end, total=self.size, validator=self.etag):
+                async for piece in self._pieces(conn, seg.start, end):
                     if self.paused:
                         raise asyncio.CancelledError
                     if self.limiter and self.limiter.rate:
@@ -562,6 +643,12 @@ class Task:
                 await asyncio.sleep(delay)
 
     async def _worker(self, lane_id: int) -> None:
+        if self.pool is None:
+            return await self._lane(lane_id)
+        async with self.pool.slots:
+            await self._lane(lane_id)
+
+    async def _lane(self, lane_id: int) -> None:
         conn = self._seed
         self._seed = None
         if conn is None:
@@ -570,21 +657,6 @@ class Task:
         try:
             while not self.paused:
                 seg = self._claim(lane_id, speed)
-                if seg is None and speed and self._lanes and not self._queue:
-                    # 局域网/高速线路可能在首个速度采样前就已有空闲连接。
-                    # 只为明显掉队且仍有大段数据的连接稍作等待。
-                    now = time.monotonic()
-                    for other in self._lanes.values():
-                        age = now - other.began
-                        if (
-                            age < 0.09
-                            and not other.shared
-                            and other.segment.size >= MIN_SPLIT
-                            and (other.segment.start - other.offset) < speed * age * 0.4
-                        ):
-                            await asyncio.sleep(0.095 - age)
-                            seg = self._claim(lane_id, speed)
-                            break
                 if seg is None:
                     break
                 lane = Lane(seg, time.monotonic(), seg.start)
@@ -718,7 +790,12 @@ class Task:
                     workers[slot] = asyncio.create_task(self._worker(slot))
 
         try:
+            if self.pool:
+                self.pool.demand[id(self)] = self._cap
             await self._save_state()
+            if self.pool:
+                self._desired = min(self._desired, self.pool.share(id(self)))
+                self.block_size = min(BLOCK, (self.size - self.done_bytes + self._desired - 1) // self._desired)
             launch()
             while workers:
                 done, _ = await asyncio.wait(
@@ -733,6 +810,11 @@ class Task:
                     continue
                 last_tick = now
                 speed = self._report()
+                ceiling = self.pool.share(id(self)) if self.pool else self._cap
+                self._desired = min(self._desired, ceiling)
+                if self._rescue(now, ceiling):
+                    launch()
+                    last_tune = now
                 if now - self._last_space >= 2:
                     self._check_space()
                 if now - last_save >= self.policy.interval and self.done_bytes < self.size:
@@ -744,17 +826,19 @@ class Task:
                     if self._errors > last_errors:
                         self._desired = max(1, self._desired // 2)
                     elif (
-                        self._desired < self._cap
+                        self._desired < ceiling
                         and len(workers) == self._desired
                         and remaining > max(self._desired * 4 * MIB, speed * 1.5)
                         and speed > 0
                         and speed >= last_speed * 0.95
                         and not (self.limiter and self.limiter.rate)
                     ):
-                        self._desired = min(self._cap, self._desired + max(1, self._desired // 2))
+                        self._desired = min(ceiling, self._desired + max(1, self._desired // 2))
                         launch()
                     last_errors, last_speed, last_tune = self._errors, speed, now
         finally:
+            if self.pool:
+                self.pool.demand.pop(id(self), None)
             for worker in workers.values():
                 worker.cancel()
             if workers:

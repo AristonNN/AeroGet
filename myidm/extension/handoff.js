@@ -191,6 +191,7 @@ async function takeOver(created) {
     await record(entry);
     let result = await postHandoff(cfg, "stage", ticket);
     let waiting=null;
+    const stageAt = Date.now();
     let progressAt = Date.now(), bytes = 0;
     for (;;) {
       if (!await eligible()) {
@@ -207,7 +208,12 @@ async function takeOver(created) {
         bytes = result.done;
       }
       if (Date.now() - progressAt > 90000) throw new Error("等待桌面下载超时");
-      await new Promise(resolve => setTimeout(resolve, 500));
+      // Poll rapidly only during the short handoff window.
+      const age = Date.now() - stageAt;
+      const remaining = item.totalBytes - bytes;
+      const interval = result.waiting ? 500 :
+        age < 400 ? 50 : age < 1200 ? 100 : remaining <= 524288 && result.done > 0 ? 150 : 500;
+      await new Promise(resolve => setTimeout(resolve, interval));
       result = await postHandoff(cfg, "status", ticket);
     }
     entry.phase = "cancel";

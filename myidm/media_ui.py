@@ -6,14 +6,16 @@ from pathlib import Path
 from urllib.parse import urlsplit, unquote, quote
 
 from .core.net import HttpError
-from .core.bilibili import page_url
+from .core.page_url import page_url
 from .core.media_url import media_address
 from .core.dl import safe_filename
 from .core.hls_remux import Remuxer
-from .core.hls_download import download_hls, download_clear_mp4
-from .core.dash import download_dash, resolve_tracks
-from .core.hls_download import _CheckedRoute, _playlist
 from .core.proxy import Route
+
+
+async def download_hls(*args, **kwargs):
+    from .core.hls_download import download_hls as fetch
+    return await fetch(*args, **kwargs)
 
 
 async def probe_qualities(url, kind, proxy):
@@ -21,10 +23,12 @@ async def probe_qualities(url, kind, proxy):
     async with asyncio.timeout(10):
         route = Route(proxy)
         if kind == "m3u8":
+            from .core.hls_download import _CheckedRoute, _playlist
             master = await _playlist(url, _CheckedRoute(route, url),
                                      allow_discontinuities=True, inspect_only=True)
             labels = master.labels
         else:
+            from .core.dash import resolve_tracks
             _, (videos, _, _) = await resolve_tracks(url, route, kind == "bili")
             labels = [track.label for track in videos]
         return list(dict.fromkeys(labels))[:64]
@@ -166,11 +170,13 @@ class MediaTask:
         if self.quality:
             params["preferred"] = self.quality
         if self.kind=="mp4":
+            from .core.hls_download import download_clear_mp4
             result=await download_clear_mp4(self.url,self.dest,**params,response_hint=True)
         elif self.kind=="m3u8":
             result=await download_hls(self.url,self.dest,**params,choose=self.choose)
         else:
             try:
+                from .core.dash import download_dash
                 result=await download_dash(self.url,self.dest,**params,choose=self.choose,
                                            bilibili=self.kind=="bili",selection=self.selection)
             finally:

@@ -1,4 +1,4 @@
-"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v1.2.0）。"""
+"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v1.3.0）。"""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ from .quality import QualityPicker
 from .speed_panel import SegmentPanel, SpeedChart
 from .core import proxy as routes
 from .core import recovery
-from .core.dl import RateLimiter, Task, safe_filename
+from .core.dl import LanePool, RateLimiter, Task, safe_filename
 from .core.local_api import (
     LocalApiServer,
     api_config_path,
@@ -181,7 +181,7 @@ class Runner(QThread):
 class MainWindow(RecoveryControls, QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AeroGet · 下载管理器 v1.2.0")
+        self.setWindowTitle("AeroGet · 下载管理器 v1.3.0")
         self.setWindowIcon(QIcon(str(_ICON_PATH)))
         self._screen_hooked = False
         self._fit_available_screen(self.screen(), initial=True)
@@ -198,6 +198,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.edge_rows: list[Item] = []
         self.download_dir = Path.home() / "Downloads"
         self.global_limiter = RateLimiter(0)
+        self.lane_pool = LanePool()
         self._build()
         self.init_recovery()
         self.bridge.phase.connect(self._on_phase)
@@ -216,7 +217,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self._load_queue()
         self._pulse = QTimer(self)
         self._pulse.timeout.connect(self.handoff_gate.tick)
-        self._pulse.timeout.connect(lambda: self.summary(True))
+        self._pulse.timeout.connect(self._sample_if_active)
         self._pulse.timeout.connect(lambda: self.recover_due())
         self._pulse.start(500)
         self.summary()
@@ -241,7 +242,7 @@ class MainWindow(RecoveryControls, QMainWindow):
             self.api_server = None
             self.bridge.log.emit(f"AeroGet 本地接收服务启动失败：{exc}")
         self._timer = QTimer(self)
-        self._timer.timeout.connect(self._save_queue)
+        self._timer.timeout.connect(self._save_if_active)
         self._timer.start(2000)
         QTimer.singleShot(0, self.recovery_boot)
 
@@ -381,7 +382,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         left.addSpacing(10)
         foot = QHBoxLayout()
         foot.setContentsMargins(11, 0, 10, 0)
-        foot.addWidget(self._label("v1.2.0", "version"))
+        foot.addWidget(self._label("v1.3.0", "version"))
         foot.addStretch()
         self.btn_theme = self._btn("", "sun", self.toggle_theme, tip="切换主题")
         foot.addWidget(self.btn_theme)
@@ -771,7 +772,8 @@ class MainWindow(RecoveryControls, QMainWindow):
             self.update_path()
 
     def _network_tick(self):
-        self._network_preview()
+        if self.route_note.isVisible() and not self.isMinimized():
+            self._network_preview()
         waiting = [
             it for it in self.items if it.proxy == routes.SYSTEM and it.status == "等待代理" and it.retry_at
         ]
@@ -960,6 +962,21 @@ class MainWindow(RecoveryControls, QMainWindow):
                     header.moveSection(current, pos)
         finally:
             self.table.setUpdatesEnabled(updates)
+
+    def _save_if_active(self):
+        if any(it.atask is not None for it in self.items):
+            self._save_queue()
+
+    def _sample_if_active(self):
+        if self.edge_rows or any(it.atask is not None for it in self.items):
+            self._last_activity = time.monotonic()
+        elif time.monotonic() - getattr(self, "_last_activity", 0) > 61:
+            return
+        if self.isMinimized() or not self.isVisible():
+            self.graph.sample_tasks(it.task for it in self.items + self.edge_rows
+                                    if it.task and it.status in ("准备", "下载中"))
+            return
+        self.summary(True)
 
     def summary(self, tick=False):
         displayed = self.items + self.edge_rows
@@ -1624,7 +1641,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 "1. 在 Edge 打开 edge://extensions，开启“开发人员模式”\n"
                 f"2. 点“加载已解压的扩展”，选择 {Path(__file__).resolve().parent / 'extension'} 文件夹\n"
                 "3. 打开扩展选项，填入上面的端口和 Token，点“验证并保存配对”\n"
-                "4. 右键选择「用 AeroGet 下载」，或点击扩展提取当前页链接。\n5. 自动接管请使用随包 1.2.0 扩展。FlClash 请开启系统代理后选择「跟随系统代理」。"
+                "4. 右键选择「用 AeroGet 下载」，或点击扩展提取当前页链接。\n5. 自动接管请使用随包 1.3.0 扩展。FlClash 请开启系统代理后选择「跟随系统代理」。"
             )
         )
         layout.addStretch(1)
@@ -1655,11 +1672,14 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.table.selectRow(index-1)
         self.table.scrollToItem(self.table.item(index-1,0))
 
+    def _running_desktop(self):
+        return sum(1 for it in self.items if it.atask is not None and not self._suspended(it))
+
     def _schedule(self) -> None:
         if self._closing:
             return
         max_tasks = self.sp_tasks.value()
-        running = sum(1 for it in self.items if it.atask is not None and not self._suspended(it))
+        running = self.handoff_gate.running_count() + self._running_desktop()
         for row, it in enumerate(self.items):
             if running >= max_tasks:
                 break
@@ -1703,6 +1723,8 @@ class MainWindow(RecoveryControls, QMainWindow):
             )
         else:
             task = Task(
+                pool=self.lane_pool,
+                fast_start=True,
                 detect_media=media.detect if not item.ticket and not item.checksum else None,
                 url=item.url,
                 dest=item.dest,
@@ -1811,9 +1833,12 @@ class MainWindow(RecoveryControls, QMainWindow):
         if status not in recovery.WAITING:
             it.retry_at = 0
         it.atask = None
+        # Checkpoints live on disk. Release block hashes and callback references.
+        it.task = None
         it.speed = 0
         self._refresh_row(row)
         self._save_queue()
+        self.handoff_gate.dispatch()
         self._schedule()
 
     def _on_renamed(self, item: Item, dest: str) -> None:

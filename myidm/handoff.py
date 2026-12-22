@@ -215,7 +215,7 @@ class PrepareGate:
         # a transfer slot. Start them in admission order as slots become free.
         if self.win._closing:
             return
-        free = min(_MAX_PREFLIGHTS, self.win.sp_tasks.value()) - self.running_count()
+        free = min(_MAX_PREFLIGHTS, self.win.sp_tasks.value() - self.win._running_desktop()) - self.running_count()
         for job in self.jobs.values():
             if free <= 0:
                 break
@@ -250,6 +250,8 @@ class PrepareGate:
                 self.ready_at.pop(ticket)
                 self.win._finish_edge(ticket)
         self.dispatch()
+        if any(it.status == "排队" for it in self.win.items):
+            self.win._schedule()
         for i, item in enumerate(self.win.edge_rows, len(self.win.items)):
             job = self.jobs.get(item.ticket)
             if job:
@@ -494,6 +496,7 @@ class Stage:
         self.phase = "排队"
         self.policy = win.policy
         self.budget = win.budget
+        self.pool = win.lane_pool
         self.limiter = RateLimiter(row["limit_kb"] * 1024) if row["limit_kb"] else win.global_limiter
         self.future = None
 
@@ -517,6 +520,7 @@ class Stage:
                     proxy=proxy,
                     conns=self.row["conns"],
                     expected=self.row["expected"],
+                    pool=self.pool, fast_start=True,
                     budget=self.budget,
                     policy=self.policy,
                     limiter=self.limiter,
