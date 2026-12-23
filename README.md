@@ -5,7 +5,7 @@
 <p align="center"><strong>Windows 文件与视频下载管理器</strong> · 桌面端 v1.4.0 · 可选 Edge 扩展 v1.3.0</p>
 
 <p align="center">
-  <a href="https://github.com/AristonNN/AeroGet/archive/refs/tags/v1.3.0.zip"><strong>下载上一版 v1.3.0 源码 ZIP</strong></a> ·
+  <a href="https://github.com/AristonNN/AeroGet/archive/refs/tags/v1.4.0.zip"><strong>下载 v1.4.0 源码 ZIP（含 Edge 扩展）</strong></a> ·
   <a href="#quickstart">安装与启动</a> ·
   <a href="#edge">连接 Edge</a> ·
   <a href="CHANGELOG.md">更新说明</a>
@@ -17,7 +17,20 @@ AeroGet 把文件和视频放在同一个下载列表里。粘贴一个链接就
 
 ![AeroGet 主窗口，顶部显示实时速度和添加下载入口，左侧可筛选任务，列表中显示进度、剩余时间和状态](docs/aeroget-queue.png)
 
-*图中为 v1.4.0 桌面端，使用演示任务。上方的 v1.3.0 下载链接保留旧版布局。*
+*图中为 v1.4.0 桌面端，使用演示任务。解压后，配套的 Edge 扩展位于 <code>myidm/extension</code>。*
+
+<details>
+<summary>查看更多截图 · 任务操作、速度读数、下载设置与浅色主题</summary>
+
+选中任务，操作栏会显示可用的命令。将鼠标移到速度曲线上，可查看对应时刻的下载速度。
+
+![选中任务与历史速度读数](docs/aeroget-selection.png)
+
+![下载设置中的主题、保存位置和网络选项](docs/aeroget-settings.png)
+
+![浅色主题下的下载列表](docs/aeroget-light.png)
+
+</details>
 
 ## v1.4.0 下载列表
 
@@ -43,7 +56,7 @@ AeroGet 把文件和视频放在同一个下载列表里。粘贴一个链接就
 > 当前提供 **Windows x64 源码包**，需要 Python 和运行依赖。ZIP 内没有独立安装程序。
 
 1. 安装 64 位 [Python](https://www.python.org/downloads/windows/)，确保终端能执行 `python --version`。本版在 Python 3.14.2 上测试。
-2. 将 v1.4.0 源码包完整解压到准备长期使用的文件夹。打开包含 `Start-AeroGet-1.4.0.cmd` 的目录，在地址栏输入 `powershell` 并按 Enter。
+2. 将 [v1.4.0 源码包](https://github.com/AristonNN/AeroGet/archive/refs/tags/v1.4.0.zip)完整解压到准备长期使用的文件夹。打开包含 `Start-AeroGet-1.4.0.cmd` 的目录，在地址栏输入 `powershell` 并按 Enter。
 3. 首次使用时在该窗口安装测试过的依赖，然后启动桌面端。
 
 ```powershell
@@ -53,7 +66,7 @@ python -m pip install "PySide6==6.12.1" "imageio-ffmpeg==0.8.1"
 
 以后双击 `Start-AeroGet-1.4.0.cmd` 即可。启动器会校验 FFmpeg，即使只下载普通文件，也需要先安装上面的依赖。
 
-**试一次下载**　复制[这份更新说明的原始文件链接](https://raw.githubusercontent.com/AristonNN/AeroGet/v1.3.0/CHANGELOG.md)，粘贴到 AeroGet 顶部输入框并按 Enter。完成后选中任务，点 **定位文件**（窄窗口显示为文件夹图标），就能找到 `CHANGELOG.md`。
+**试一次下载**　复制[这份更新说明的原始文件链接](https://raw.githubusercontent.com/AristonNN/AeroGet/v1.4.0/CHANGELOG.md)，粘贴到 AeroGet 顶部输入框并按 Enter。完成后选中任务，点 **定位文件**（窄窗口显示为文件夹图标），就能找到 `CHANGELOG.md`。
 
 默认保存目录为 `%LOCALAPPDATA%\AeroGet-1.2.0-Independent\Home\Downloads`。1.4.0 沿用旧目录以保留队列和配对信息，可在 **下载设置** 中更改保存位置。
 
@@ -82,7 +95,7 @@ python -B edge_wake.py install
 <details>
 <summary>升级、移动目录或移除唤醒组件</summary>
 
-- **原目录升级**　退出桌面端，更新文件后重新启动，在 Edge 重新加载扩展并刷新网页。
+- **原目录升级**　从 v1.3.0 升级时，退出桌面端，在原目录更新文件后重新启动。已配对的 v1.3.0 扩展可继续使用。
 - **移动目录**　从新位置加载扩展、重新配对，并在新目录重新执行安装命令。唤醒组件依赖本机的 64 位 .NET Framework 编译器和 Python。
 - **移除组件**　在项目目录运行 `python -B edge_wake.py remove`，然后在扩展设置里关闭自动唤醒。
 
@@ -118,7 +131,7 @@ python -B edge_wake.py install
 
 扩展通过网页和网络请求权限识别媒体来源，通过下载权限处理交接。桌面接收服务只监听本机。请勿在截图、日志或公开反馈中贴出配对 Token、Cookie 或带临时凭据的下载链接。
 
-[详细使用说明与文件类型列表](README-1.3.0.md) · [更新说明](CHANGELOG.md) · [全部版本](https://github.com/AristonNN/AeroGet/tags) · [第三方软件说明](THIRD-PARTY-NOTICES.md)
+[详细使用说明与文件类型列表](USER-GUIDE.md) · [更新说明](CHANGELOG.md) · [全部版本](https://github.com/AristonNN/AeroGet/tags) · [第三方软件说明](THIRD-PARTY-NOTICES.md)
 
 <details>
 <summary>历史版本索引</summary>
@@ -147,6 +160,7 @@ python -B edge_wake.py install
 | `v1.1.2` | HLS 时间线与预览兼容 |
 | `v1.2.0` | 统一下载队列与 B 站公开投稿 |
 | `v1.3.0` | 慢连接分流、小文件首段复用、Edge 自适应交接和任务调度 |
+| [v1.4.0](https://github.com/AristonNN/AeroGet/tree/v1.4.0) | 文件类型筛选、按任务状态显示操作、速度图读数和分组设置 |
 
 v0.8.0-dev、v0.9.0-dev 的变更记录保存在 v1.0.0 标签下的 myidm 目录，未找到对应的独立源码包。早期版本中的个人路径已替换。仓库排除了下载数据、日志、测试现场、个人设置和已打包的 Windows 二进制程序。
 

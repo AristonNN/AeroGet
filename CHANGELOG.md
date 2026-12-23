@@ -7,6 +7,7 @@
 - 简化深色和浅色界面，统一图标、间距与数字字宽。低高度窗口会缩小统计区和列表行距。
 - 下载设置按常规、连接与限速、请求与校验分组，可直接搜索。搜索文件名用 Ctrl+F，输入链接用 Ctrl+L。
 - 沿用 1.3.0 接口和 Edge 扩展。原目录升级只需退出并重新打开桌面端，保留队列、配对、代理和唤醒配置。
+- 本版通过 137 项隔离回归测试。[下载 v1.4.0 源码包](https://github.com/AristonNN/AeroGet/archive/refs/tags/v1.4.0.zip) · [使用指南](USER-GUIDE.md)
 
 ## v1.3.0
 
@@ -37,7 +38,7 @@
 - 在扩展弹窗一键开启全类型接管，保留已有网站、大小规则和自定义扩展名列表。延长等待下载信息的时间，支持无后缀文件。
 - 已配对的扩展可按需唤醒桌面端，多个同时到达的请求共用一次启动。支持普通接管、右键下载、批量提取和主动点击视频下载。悬停不会启动应用。
 - 全类型模式在启动期间暂时暂停 Edge 原任务，只有文件通过校验后才取消原任务。交接失败时尝试恢复 Edge，弹窗显示最近一次交接结果。未知大小、无痕、风险文件和无法独立校验的下载仍由浏览器处理。
-- 新增当前用户的本机唤醒组件，安装与移除方法见[普通文件下载](README-1.3.0.md#普通文件下载)。
+- 新增当前用户的本机唤醒组件，安装与移除方法见[普通文件下载](USER-GUIDE.md#普通文件下载)。
 
 ### 下载时选择画质
 
@@ -56,7 +57,7 @@
 - 修复加载提示替换菜单时误触发自动关闭的问题。点击「查看登录画质」后即使移开鼠标也能继续选择，点外部、再次点击按钮或按 Esc 可收起。
 - 按钮优先放在播放器上边框外侧，右边对齐。右侧够宽时菜单也在框外展开。顶部空间不足时按钮移至右侧，两边都放不下时回到画面内。悬停预览卡片的按钮保留在卡片内。
 
-[桌面端改动](https://github.com/AristonNN/AeroGet/commit/515b853e5e969dcfd95f587ee3d012a3196c1933) · [Edge 改动与交互测试](https://github.com/AristonNN/AeroGet/commit/f9e3b5923623216cd57c7ca9b30a9f1cb7962eee) · [使用说明与限制](README-1.3.0.md)
+[桌面端改动](https://github.com/AristonNN/AeroGet/commit/515b853e5e969dcfd95f587ee3d012a3196c1933) · [Edge 改动与交互测试](https://github.com/AristonNN/AeroGet/commit/f9e3b5923623216cd57c7ca9b30a9f1cb7962eee) · [使用说明与限制](USER-GUIDE.md)
 
 ## 各版主要变化
 
@@ -64,7 +65,7 @@
 
 | 版本 | 主要变化 |
 | --- | --- |
-| [v1.2.0](https://github.com/AristonNN/AeroGet/blob/v1.2.0/README-1.3.0.md) | 视频和普通文件共用输入框与下载队列。支持 B 站公开投稿、BV 号和分 P。 |
+| [v1.2.0](https://github.com/AristonNN/AeroGet/blob/v1.2.0/README-1.2.0.md) | 视频和普通文件共用输入框与下载队列。支持 B 站公开投稿、BV 号和分 P。 |
 | [v1.1.2](https://github.com/AristonNN/AeroGet/blob/v1.1.2/README-1.1.2.md) | 兼容更多 HLS 时间线断点，细分请求失败提示。增加爱给网 MP4 预览另存入口。 |
 | [v1.1.1](https://github.com/AristonNN/AeroGet/blob/v1.1.1/README-1.1.1.md) | 扩展提供 119 条普通文件接管规则，按响应类型识别无后缀媒体。 |
 | [v1.1.0](https://github.com/AristonNN/AeroGet/blob/v1.1.0/README-1.1.0.md) | 加入视频下载预览，支持静态 DASH、明文 HLS 和本机音视频合并。 |
