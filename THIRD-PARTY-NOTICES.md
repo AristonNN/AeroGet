@@ -22,3 +22,11 @@
 |PyInstaller 6.22.3 启动器|EXE 引导与 Python 归档运行|[PyInstaller GPL 和启动器分发例外](https://pyinstaller.org/en/stable/license.html)、[6.22.3 固定版本](https://pypi.org/project/pyinstaller/6.22.3/)；保留发行包带的许可文档。其构建时 Python 依赖不必然是运行时依赖。|
 
 如要把包发送给私人校验范围以外的人：核对收集到的 Qt 模块及每个原始通知、附适用的 LGPL/GPL 完整文本、确保相应版本的源码供应与允许更换 Qt 共享库，复核其余 DLL 的许可和署名。现场 Qt wheel 的原始许可证文件不一定含 LGPL/GPL 全文，不要用商业许可文件或本清单冒充全文。若已有审核过的对应许可原文，可放到源码根 `license_texts`，Spec 会按原件收集其 .txt 文件。
+
+## Plus Jakarta Sans
+
+界面使用 [Plus Jakarta Sans](https://github.com/google/fonts/tree/main/ofl/plusjakartasans) 的直立可变字体。原字体随桌面端分发，仅在应用进程中加载。
+
+Copyright 2020 The Plus Jakarta Sans Project Authors (https://github.com/tokotype/PlusJakartaSans)
+
+[SIL Open Font License 1.1](license_texts/PlusJakartaSans-OFL.txt)

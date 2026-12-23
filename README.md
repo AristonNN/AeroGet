@@ -2,10 +2,10 @@
 
 <h1 align="center">AeroGet</h1>
 
-<p align="center"><strong>Windows 文件与视频下载管理器</strong> · v1.3.0 · 可选 Microsoft Edge 扩展</p>
+<p align="center"><strong>Windows 文件与视频下载管理器</strong> · 桌面端 v1.4.0 · 可选 Edge 扩展 v1.3.0</p>
 
 <p align="center">
-  <a href="https://github.com/AristonNN/AeroGet/archive/refs/tags/v1.3.0.zip"><strong>下载 v1.3.0 源码 ZIP</strong></a> ·
+  <a href="https://github.com/AristonNN/AeroGet/archive/refs/tags/v1.3.0.zip"><strong>下载上一版 v1.3.0 源码 ZIP</strong></a> ·
   <a href="#quickstart">安装与启动</a> ·
   <a href="#edge">连接 Edge</a> ·
   <a href="CHANGELOG.md">更新说明</a>
@@ -17,7 +17,14 @@ AeroGet 把文件和视频放在同一个下载列表里。粘贴一个链接就
 
 ![AeroGet 主窗口，顶部显示实时速度和添加下载入口，左侧可筛选任务，列表中显示进度、剩余时间和状态](docs/aeroget-queue.png)
 
-*上图为桌面端新版界面预览。v1.3.0 源码包的布局略有不同，图中的文件、进度和速度均为演示数据。*
+*图中为 v1.4.0 桌面端，使用演示任务。上方的 v1.3.0 下载链接保留旧版布局。*
+
+## v1.4.0 下载列表
+
+- 点列表上方的文件类型即可筛选。窗口较窄时，用左上角的下拉框切换类型。
+- 选中任务后，筛选栏会显示当前可用的操作。用 Ctrl 或 Shift 多选，按 Esc 返回筛选和排序。取消下载会清除临时文件，移除任务前请留意确认提示。
+- 在速度图上移动鼠标查看过去 60 秒的采样值。空心圆标记峰值，缺少采样的时间段留空。
+- 在「下载设置」中搜索目录、代理、限速或校验。可切换深色、浅色和跟随系统三种外观。
 
 ## 可以用它做什么？
 
@@ -36,22 +43,24 @@ AeroGet 把文件和视频放在同一个下载列表里。粘贴一个链接就
 > 当前提供 **Windows x64 源码包**，需要 Python 和运行依赖。ZIP 内没有独立安装程序。
 
 1. 安装 64 位 [Python](https://www.python.org/downloads/windows/)，确保终端能执行 `python --version`。本版在 Python 3.14.2 上测试。
-2. [下载 v1.3.0](https://github.com/AristonNN/AeroGet/archive/refs/tags/v1.3.0.zip)，完整解压到准备长期使用的文件夹。打开包含 `Start-AeroGet-1.3.0.cmd` 的目录，在地址栏输入 `powershell` 并按 Enter。
+2. 将 v1.4.0 源码包完整解压到准备长期使用的文件夹。打开包含 `Start-AeroGet-1.4.0.cmd` 的目录，在地址栏输入 `powershell` 并按 Enter。
 3. 首次使用时在该窗口安装测试过的依赖，然后启动桌面端。
 
 ```powershell
 python -m pip install "PySide6==6.12.1" "imageio-ffmpeg==0.8.1"
-.\Start-AeroGet-1.3.0.cmd
+.\Start-AeroGet-1.4.0.cmd
 ```
 
-以后双击 `Start-AeroGet-1.3.0.cmd` 即可。启动器会校验 FFmpeg，即使只下载普通文件，也需要先安装上面的依赖。
+以后双击 `Start-AeroGet-1.4.0.cmd` 即可。启动器会校验 FFmpeg，即使只下载普通文件，也需要先安装上面的依赖。
 
-**试一次下载**　复制[这份更新说明的原始文件链接](https://raw.githubusercontent.com/AristonNN/AeroGet/v1.3.0/CHANGELOG.md)，粘贴到 AeroGet 顶部输入框并按 Enter。完成后选中任务，点 **定位文件**，就能找到 `CHANGELOG.md`。
+**试一次下载**　复制[这份更新说明的原始文件链接](https://raw.githubusercontent.com/AristonNN/AeroGet/v1.3.0/CHANGELOG.md)，粘贴到 AeroGet 顶部输入框并按 Enter。完成后选中任务，点 **定位文件**（窄窗口显示为文件夹图标），就能找到 `CHANGELOG.md`。
 
-默认保存目录为 `%LOCALAPPDATA%\AeroGet-1.2.0-Independent\Home\Downloads`。1.3.0 沿用旧目录以保留队列和配对信息，可在 **下载设置** 中更改保存位置。
+默认保存目录为 `%LOCALAPPDATA%\AeroGet-1.2.0-Independent\Home\Downloads`。1.4.0 沿用旧目录以保留队列和配对信息，可在 **下载设置** 中更改保存位置。
 
 <a id="edge"></a>
 ## 连接 Edge（可选）
+
+桌面端 v1.4.0 沿用 v1.3.0 的配对接口。已在原目录配对的 v1.3.0 扩展可以继续使用。
 
 1. 在 AeroGet 左侧点 **浏览器扩展**，记下「状态：运行中」旁的端口，点 **复制 Token**。
 2. 在 Edge 地址栏输入 `edge://extensions/`，打开 **开发人员模式**，点 **加载已解压的扩展**，选择解压目录下的 `myidm\extension` 文件夹。

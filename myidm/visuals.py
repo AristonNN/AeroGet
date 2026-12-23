@@ -1,41 +1,45 @@
 """AeroGet 0.4 · Qt 原生矢量图标、配色、队列单元格与最近一分钟的实时曲线。"""
 
-from collections import deque
+from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
-    QLinearGradient,
+    QFontDatabase,
     QPainter,
-    QPainterPath,
-    QPen,
     QPixmap,
 )
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QWidget
+from PySide6.QtWidgets import QStyle, QStyledItemDelegate
 
 DARK = dict(
-    bg="#131317",
-    side="#0E0E11",
-    panel="#17171C",
-    field="#1D1D22",
-    border="#303036",
-    muted="#ACACB5",
-    text="#F5F5F7",
-    hover="#222227",
-    accent="#83C6FF",
-    select="#242429",
-    blue="#70B9FB",
-    green="#46D596",
-    orange="#EBB374",
-    red="#FF8992",
-    track="#35353D",
-    muted2="#858590",
+    bg="#0A0A0B",
+    secondary="#212124",
+    divider="#252528",
+    complete="#676E7B",
+    side="#101011",
+    panel="#171719",
+    field="#212124",
+    border="#303034",
+    muted="#A3A5AE",
+    text="#F5F5F5",
+    hover="#222225",
+    accent="#80AFFF",
+    select="#1C2940",
+    blue="#619BFF",
+    green="#53CF94",
+    orange="#E7B65B",
+    red="#FB838C",
+    track="#303036",
+    muted2="#777984",
 )
 LIGHT = dict(
-    bg="#F3F6FB",
+    bg="#F4F5F7",
+    secondary="#FFFFFF",
+    divider="#E7E9EE",
+    complete="#A8B1C2",
     side="#FFFFFF",
     panel="#FFFFFF",
     field="#F6F8FC",
@@ -77,6 +81,7 @@ GLYPHS = {
     "retry": "M4 10A8.5 8.5 0 1 1 5 17 M4 4v6h6",
     "file": "M5 3h9l5 5v13H5z M14 3v6h5 M9 13h6 M9 17h5",
     "video": "M3 5h18v14H3z M10 9l5 3-5 3z",
+    "image": "M3 4h18v16H3z M3 17l6-6 4 4 3-3 5 5 M16 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0",
     "archive": "M3 4h18v5H3z M5 9v11h14V9 M10 13h4",
     "audio": "M10 17V5l10-2v12 M10 17a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0 M20 15a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
     "app": "M3 4h18v16H3z M3 9h18 M8 9v11",
@@ -106,54 +111,65 @@ def style(c):
     rules = """
     QWidget { color: @text; font-family: 'Microsoft YaHei UI'; font-size: 13px; }
     QWidget#base, QDialog, QMessageBox { background: @bg; }
-    QWidget#rail { background: @side; border-right: 1px solid @divider; }
-    QFrame#card { background: @panel; border: 1px solid @border; border-radius: 13px; }
+    QWidget#rail { background: @side; }
+    QFrame#card { background: @panel; border: none; border-radius: 12px; }
     QFrame#line { background: @border; max-width:1px; }
     QLabel {background: transparent; border: 0; }
-    QLabel#brand {font-family:'Segoe UI'; font-weight: 700; font-size: 23px;}
-    QLabel#title {font-size: 24px; font-weight: 500;}
-    QLabel#speed {font-family: 'Segoe UI'; font-weight: 600; font-size: 32px;}
-    QLabel#number {font-family: 'Segoe UI'; font-weight: 600; font-size: 23px;}
+    QLabel#brand {font-family:'@latin'; font-weight: 700; font-size: 22px;}
+    QLabel#title {font-size: 24px; font-weight: 600;}
+    QLabel#speed {font-family: '@latin'; font-weight: 600; font-size: 32px;}
+    QLabel#number {font-family: '@latin'; font-weight: 600; font-size: 22px;}
     QLabel#muted {color: @muted; font-size:12px;}
     QLabel#dim {color: @muted; font-size:13px;}
     QLabel#caption {color:@muted; font-size:12px; font-weight:600;}
     QLabel#smallblue {color: @accent; font-size:12px; font-weight:600;}
     QLabel#strong {font-size:15px; font-weight:600;}
-    QLabel#version {font-family:'Segoe UI'; font-size:12px; color:@muted;}
+    QLabel#version {font-family:'@latin'; font-size:12px; color:@muted;}
     QComboBox,QLineEdit,QSpinBox {background:@field; border:1px solid @border; border-radius:8px;padding:6px 10px;min-height:20px;selection-background-color:#235FC7; selection-color:white;}
     QFrame#navMark {background:@accent; border-radius:1px;}
     QFrame#divider {background:@divider;}
-    QFrame#identity {background:@panel; border:1px solid @border; border-radius:11px;}
+    QFrame#identity {background:transparent; border-top:1px solid @divider;}
+    QPushButton#category {color:@muted; border-radius:6px; padding:5px 12px;}
+    QPushButton#category:checked {color:@text; background:@track;}
+    QPushButton#category:hover {color:@text;}
+    QPushButton#category:focus {border-color:@accent;}
+    QComboBox#task-sort, QComboBox#task-type-filter {background:@field; border:1px solid transparent;}
+    QComboBox#task-sort:focus, QComboBox#task-type-filter:focus {border-color:@accent;}
+    QComboBox#task-sort:hover, QComboBox#task-type-filter:hover {border-color:@border;}
+    QLabel#selection {color:@accent; font-size:13px; font-weight:600;}
+    QLineEdit#search:focus {border-color:@accent;}
     QWidget#settingsPage, QScrollArea#settingsScroll {background:@bg; border:0;}
     QLabel#rowTitle {font-size:15px; color:@text;}
-    QLineEdit#search {background:@panel; padding-left:6px; min-height:23px;}
+    QLineEdit#search {background:@field; border-color:transparent; padding-left:6px; min-height:23px;}
     QComboBox {padding-right:26px;}
     QComboBox::drop-down {subcontrol-origin:border; subcontrol-position:center right; border:none; width:28px;}
     QComboBox::down-arrow {image:url("@chevron");width:12px;height:12px;}
     QComboBox:hover, QComboBox:focus {border-color:@accent;}
     QComboBox QAbstractItemView {background:@panel;color:@text;selection-background-color:@select;selection-color:@accent;}
-    QLineEdit#url {background: @panel; border-radius:10px; font-size:14px; padding-left:12px;}
+    QLineEdit#url {background:@panel; border-color:transparent; border-radius:8px; font-size:14px; padding-left:12px;}
     QLineEdit#url, QPushButton[entry="true"] {min-height:26px;}
+    QPushButton#primary[entry="true"] {padding:6px 18px;}
     QLineEdit:focus, QSpinBox:focus, QLineEdit#url:focus {border-color:@accent;}
     QPushButton {background:transparent;border:1px solid transparent;border-radius:8px;padding:6px 9px;color:@text;min-height:18px;}
     QPushButton:hover {background:@hover;}
     QPushButton:pressed {background:@select;}
     QPushButton:focus {border-color:@accent;}
     QPushButton:disabled {color:@muted2;}
-    QPushButton#nav { text-align:left; padding:5px 14px; font-size:14px; border-radius:9px; color:@muted; }
+    QPushButton#nav { text-align:left; padding:5px 14px; font-size:14px; border-radius:8px; color:@muted; }
     QDialog QPushButton#nav {min-height:30px;}
     QPushButton#nav:checked {background:@select; color:@text; font-weight:500;}
-    QPushButton#primary {background:@blue;color:#FFFFFF;font-weight:600;padding:7px 18px;border-radius:9px;}
+    QPushButton#primary {background:@blue;color:#FFFFFF;font-weight:600;padding:7px 18px;border-radius:8px;}
     QPushButton#primary:hover {background:#4888FF;}
     QPushButton#primary:pressed {background:#225FCC;}
-    QPushButton#secondary {background:@panel; border:1px solid @border;}
+    QPushButton#secondary {background:@secondary; border:1px solid transparent;}
+    QPushButton#secondary:focus {border-color:@accent;}
     QPushButton#secondary:hover {background:@hover;}
     QPushButton#danger:enabled:hover {background:@hover; color:@red;}
     QPushButton#path {color:@muted; text-align:left; font-size:12px; padding: 3px 4px;}
     QTableWidget {background:@panel; color:@text; border:none; outline:0; gridline-color:@border; selection-background-color:@select;selection-color:@text;}
     QTableWidget::item {border:0; border-bottom:1px solid @border; padding:0 7px;}
     QHeaderView, QHeaderView::section {background:@field; border:0; color:@muted; font-size:12px;}
-    QHeaderView::section {padding-left:10px; border-top:1px solid @border; border-bottom:1px solid @border;}
+    QHeaderView::section {padding-left:10px; border:0;}
     QPlainTextEdit {background:@field; color:@muted; border:1px solid @border; border-radius:8px; font-size:12px; padding:6px;}
     QScrollBar:vertical {width:9px; background:transparent; margin:0;}
     QScrollBar:horizontal {height:9px; background:transparent; margin:0;}
@@ -168,63 +184,28 @@ def style(c):
     QCheckBox {spacing:8px;}
     QCheckBox::indicator {width:14px;height:14px;border:1px solid @muted2;border-radius:4px;background:@field;}
     QCheckBox::indicator:checked {background:@blue;border:2px solid @accent;width:12px;height:12px;}
-    QPushButton#step {padding:0px; background:@field; color:@accent; font-family:'Segoe UI';font-size:17px; border:1px solid @border; border-radius:6px;}
+    QPushButton#step {padding:0px; background:@field; color:@accent; font-family:'@latin';font-size:17px; border:1px solid @border; border-radius:6px;}
     QPushButton#step:hover {background:@select;}
     """
     rules = rules.replace("@chevron", (Path(__file__).parent / "assets" / "chevron.svg").as_posix())
-    rules = rules.replace("@divider", "#29292F" if c == DARK else c["border"])
+    rules = rules.replace("@latin", interface_family())
     for name in sorted(c, key=len, reverse=True):
         rules = rules.replace("@" + name, c[name])
     return rules
 
 
-class Sparkline(QWidget):
-    def __init__(self, parent):
-        super().__init__()
-        self.values = deque([0.0] * 121, maxlen=121)
-        self.setMinimumSize(100, 60)
-        self.window_ref = parent
+@lru_cache(maxsize=1)
+def interface_family():
+    """Register the bundled face for this process only."""
+    idx = QFontDatabase.addApplicationFont(str(Path(__file__).parent / "assets" / "PlusJakartaSans.ttf"))
+    return "Plus Jakarta Sans" if idx >= 0 else "Segoe UI"
 
-    def sample(self, speed):
-        self.values.append(speed)
-        self.update()
 
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        c = self.window_ref.colors
-        w, h = self.width() - 10, self.height() - 10
-        peak = max(max(self.values) * 1.1, 1)
-        p.setPen(QPen(QColor(c["border"]), 1, Qt.DotLine))
-        for i in range(3):
-            p.drawLine(5, 5 + round(i * h / 2), w + 5, 5 + round(i * h / 2))
-        path = QPainterPath()
-        prev = QPointF()
-        for i, val in enumerate(self.values):
-            pt = QPointF(5 + w * i / 120, 5 + h * (1 - val / peak))
-            if i:
-                mid = (pt.x() + prev.x()) * 0.5
-                path.cubicTo(mid, prev.y(), mid, pt.y(), pt.x(), pt.y())
-            else:
-                path.moveTo(pt)
-            prev = pt
-        area = QPainterPath(path)
-        area.lineTo(w + 5, h + 5)
-        area.lineTo(5, h + 5)
-        area.closeSubpath()
-        grad = QLinearGradient(0, 0, 0, h + 5)
-        top = QColor(c["blue"])
-        top.setAlpha(93)
-        end = QColor(c["blue"])
-        end.setAlpha(3)
-        grad.setColorAt(0, top)
-        grad.setColorAt(1, end)
-        p.fillPath(area, grad)
-        p.setPen(QPen(QColor(c["accent"]), 2))
-        p.drawPath(path)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(c["accent"]))
-        p.drawEllipse(pt, 3.3, 3.3)
+def number_font(base):
+    font = QFont(base)
+    font.setFamily(interface_family())
+    font.setFeature(QFont.Tag("tnum"), 1)
+    return font
 
 
 class CellDelegate(QStyledItemDelegate):
@@ -241,32 +222,22 @@ class CellDelegate(QStyledItemDelegate):
             p.fillRect(rect, QColor(c["select"]))
         elif option.state & QStyle.State_MouseOver:
             p.fillRect(rect, QColor(c["hover"]))
-        p.fillRect(rect.x(), rect.bottom(), rect.width(), 1, QColor("#27272D" if c == DARK else c["border"]))
+        p.fillRect(rect.x(), rect.bottom(), rect.width(), 1, QColor(c["divider"]))
         col = index.column()
         label = index.data() or ""
         value = index.data(Qt.UserRole)
         y = rect.center().y() + 0.5
-        font = QFont(option.font)
-        font.setPixelSize(14)
+        p.setClipRect(rect)
+        font = number_font(option.font) if col in (1, 2, 3, 4) else QFont(option.font)
+        font.setPixelSize(14 if col == 0 else 13)
         p.setFont(font)
         p.setPen(QColor(c["text"] if col in (0, 3) else c["muted"]))
         if col == 0:
-            ico, tint = {
-                "压缩包": ("archive", "orange"),
-                "文档": ("file", "accent"),
-                "视频": ("video", "accent"),
-                "音频": ("audio", "green"),
-                "程序": ("app", "accent"),
-            }.get(value, ("file", "muted"))
-            x = rect.x() + 16
-            bg = QColor(c[tint])
-            bg.setAlpha(26)
-            p.setPen(Qt.NoPen)
-            p.setBrush(bg)
-            p.drawRoundedRect(QRectF(x, y - 16, 32, 32), 8, 8)
-            p.drawPixmap(x + 7, int(y - 9), self.owner.icon_pix(ico, tint))
+            icon = {"压缩包": "archive", "图片": "image", "视频": "video",
+                    "音频": "audio", "程序": "app"}.get(value, "file")
+            p.drawPixmap(rect.x() + 16, int(y - 10), self.owner.icon_pix(icon, "muted", 20))
             p.setPen(QColor(c["text"]))
-            rect = rect.adjusted(58, 0, -10, 0)
+            rect = rect.adjusted(48, 0, -12, 0)
             label = p.fontMetrics().elidedText(label, Qt.ElideMiddle, rect.width())
         elif col == 2 and value is not None:
             f = min(1.0, max(0.0, float(value)))
@@ -276,7 +247,9 @@ class CellDelegate(QStyledItemDelegate):
             p.setBrush(QColor(c["track"]))
             p.drawRoundedRect(QRectF(x, y - 2.5, width, 5), 3, 3)
             if f:
-                p.setBrush(QColor(c["green" if f >= 1 else "blue"]))
+                status = index.siblingAtColumn(5).data()
+                tint = "complete" if status in ("完成", "已暂停", "已取消") else "blue"
+                p.setBrush(QColor(c[tint]))
                 p.drawRoundedRect(QRectF(x, y - 2.5, max(f * width, 3), 5), 3, 3)
             p.setPen(QColor(c["text"]))
             p.drawText(
@@ -304,19 +277,15 @@ class CellDelegate(QStyledItemDelegate):
                 "校验失败": "red",
                 "需要处理": "orange",
                 "断点异常": "red",
-                "已暂停": "orange",
+                "已暂停": "muted",
                 "失败": "red",
                 "准备": "accent",
                 "下载中": "accent",
             }.get(label, "muted")
             fg = QColor(c[tint])
-            bg = QColor(fg)
-            bg.setAlpha(25)
             p.setPen(Qt.NoPen)
-            p.setBrush(bg)
-            p.drawRoundedRect(QRectF(rect.x() + 5, y - 12, 82, 24), 12, 12)
             p.setBrush(fg)
-            p.drawEllipse(QPointF(rect.x() + 17, y), 3, 3)
+            p.drawEllipse(QPointF(rect.x() + 13, y), 3, 3)
             p.setPen(fg)
             font.setPixelSize(12)
             p.setFont(font)
@@ -325,7 +294,6 @@ class CellDelegate(QStyledItemDelegate):
                 label = "已完成"
         else:
             rect = rect.adjusted(10, 0, -3, 0)
-            if col == 3 and label != "—":
-                p.setPen(QColor(c["accent"]))
+            label = p.fontMetrics().elidedText(label, Qt.ElideRight, rect.width())
         p.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, label)
         p.restore()

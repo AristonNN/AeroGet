@@ -71,7 +71,7 @@ class VideoQueueUI(unittest.TestCase):
             runpy.run_module("myidm", run_name="__main__")
         self.assertEqual(exit_code.exception.code, 0)
         self.assertEqual(len(observed), 1)
-        self.assertIn("v1.3.0", observed[0][0])
+        self.assertIn("v1.4.0", observed[0][0])
         self.assertTrue(observed[0][1].resolve().is_relative_to(self.root))
         win = self.window()
         self.assertEqual(media.classify("https://example.test/样片.m3u8")[1],"m3u8")

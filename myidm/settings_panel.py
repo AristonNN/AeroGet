@@ -2,6 +2,7 @@
 
 from PySide6.QtCore import Qt, QRectF
 
+from . import DESKTOP_VERSION
 from .appearance import apply_native_chrome
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
@@ -63,8 +64,8 @@ class SettingsPanel(QDialog):
         rail.setFixedWidth(200)
         layout.addWidget(rail)
         left = QVBoxLayout(rail)
-        left.setContentsMargins(16, 23, 16, 18)
-        left.setSpacing(6)
+        left.setContentsMargins(16, 24, 16, 16)
+        left.setSpacing(4)
         title = owner._label("下载设置", "title")
         title.setIndent(10)
         left.addWidget(title)
@@ -76,13 +77,13 @@ class SettingsPanel(QDialog):
         self.search.setAccessibleName("搜索设置")
         self.find = self.search.addAction(QIcon(), QLineEdit.LeadingPosition)
         left.addWidget(self.search)
-        left.addSpacing(10)
+        left.addSpacing(12)
         self.buttons = []
         for i, (name, icon) in enumerate(self.sections):
             btn = owner._btn("  " + name, icon, lambda _, n=i: self.select(n), "nav")
             btn.setAutoDefault(False)
             btn.setCheckable(True)
-            btn.setFixedHeight(42)
+            btn.setFixedHeight(40)
             box = QHBoxLayout(btn)
             box.setContentsMargins(0, 0, 0, 0)
             mark_navigation(btn, box)
@@ -100,14 +101,14 @@ class SettingsPanel(QDialog):
         foot.setContentsMargins(14, 12, 14, 12)
         foot.addWidget(owner._label("AeroGet", "strong"))
         foot.addStretch()
-        foot.addWidget(owner._label("v1.3.0", "version"))
+        foot.addWidget(owner._label(f"v{DESKTOP_VERSION}", "version"))
         left.addWidget(identity)
         body = QVBoxLayout()
-        body.setContentsMargins(28, 23, 26, 18)
+        body.setContentsMargins(24, 24, 24, 16)
         layout.addLayout(body, 1)
         self.heading = owner._label("", "title")
         body.addWidget(self.heading)
-        body.addSpacing(7)
+        body.addSpacing(8)
         self.scroll = QScrollArea()
         self.scroll.setObjectName("settingsScroll")
         self.scroll.setWidgetResizable(True)
@@ -118,14 +119,14 @@ class SettingsPanel(QDialog):
         body.addWidget(self.scroll, 1)
         self.content = QVBoxLayout(page)
         self.content.setContentsMargins(0, 0, 6, 0)
-        self.content.setSpacing(21)
+        self.content.setSpacing(24)
         self.content.setAlignment(Qt.AlignTop)
         self.groups = {}
         self.empty = owner._label("没有匹配的设置，试试其他关键词。", "dim")
         self.content.addWidget(self.empty)
         self.empty.hide()
         footer = QHBoxLayout()
-        footer.addWidget(owner._label("主题和网络模式会自动保存，其他设置仅本次运行有效。", "muted"))
+        footer.addWidget(owner._label("主题与网络模式自动保存，其余设置仅本次有效。", "muted"))
         footer.addStretch()
         done = QPushButton("完成")
         done.setObjectName("primary")
@@ -148,7 +149,7 @@ class SettingsPanel(QDialog):
         card.setObjectName("card")
         layout.addWidget(card)
         rows = QVBoxLayout(card)
-        rows.setContentsMargins(18, 0, 18, 0)
+        rows.setContentsMargins(16, 0, 16, 0)
         rows.setSpacing(0)
         self.content.addWidget(section)
         self.groups[rows] = (index, section, [title, keywords, self.sections[index][0]])
@@ -162,10 +163,10 @@ class SettingsPanel(QDialog):
             line.setFixedHeight(1)
             rows.addWidget(line)
         row = QHBoxLayout()
-        row.setSpacing(10)
+        row.setSpacing(8)
         row.setContentsMargins(0, 16, 0, 16)
         labels = QVBoxLayout()
-        labels.setSpacing(3)
+        labels.setSpacing(4)
         labels.addWidget(self.owner._label(title, "rowTitle"))
         if detail:
             note = self.owner._label(detail, "muted")

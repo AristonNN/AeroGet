@@ -1,4 +1,4 @@
-"""PySide6 图形界面：多任务队列 + 分段下载（IDM 风格 v1.3.0）。"""
+"""PySide6 图形界面：多任务队列、分段下载与浏览器接管。"""
 
 from __future__ import annotations
 
@@ -35,6 +35,8 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
+    QStackedWidget,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -56,7 +58,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import batch, handoff
+from . import DESKTOP_VERSION, batch, handoff
 from .settings_panel import SettingsPanel, Switch, mark_navigation
 from .appearance import LABELS, ThemeController, appearance_stylesheet
 from . import media_ui as media
@@ -72,7 +74,7 @@ from .core.local_api import (
     remember_port,
 )
 from .recovery_ui import RecoveryControls
-from .visuals import DARK, LIGHT, CellDelegate, glyph, style
+from .visuals import DARK, LIGHT, CellDelegate, glyph, number_font, style
 
 _ICON_PATH = Path(__file__).resolve().parent / "assets" / "aeroget.ico"
 
@@ -180,7 +182,7 @@ class Runner(QThread):
 class MainWindow(RecoveryControls, QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AeroGet · 下载管理器 v1.3.0")
+        self.setWindowTitle(f"AeroGet · 下载管理器 v{DESKTOP_VERSION}")
         self.setWindowIcon(QIcon(str(_ICON_PATH)))
         self._screen_hooked = False
         self._fit_available_screen(self.screen(), initial=True)
@@ -298,6 +300,9 @@ class MainWindow(RecoveryControls, QMainWindow):
             if btn in self.nav:
                 tint = "accent" if btn.isChecked() else "muted"
             btn.setIcon(QIcon(self.icon_pix(symbol, tint)))
+        for label in (self.speed_label, self.tasks_label, self.conn_label, self.done_label,
+                      self.peak_label, *self.badges):
+            label.setFont(number_font(label.font()))
         self.find_action.setIcon(QIcon(self.icon_pix("search")))
         self.theme_choice.setCurrentIndex(self.theme_choice.findData(self.appearance.mode))
         self.options.refresh_theme()
@@ -305,6 +310,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.link_action.setIcon(QIcon(self.icon_pix("link", "accent")))
         self.empty_icon.setPixmap(self.icon_pix("download", "accent", 42))
         self.graph.update()
+        self.update_buttons()
         self.table.viewport().update()
 
     def toggle_theme(self):
@@ -330,10 +336,10 @@ class MainWindow(RecoveryControls, QMainWindow):
 
         rail = QWidget()
         rail.setObjectName("rail")
-        rail.setFixedWidth(210)
+        rail.setFixedWidth(208)
         left = QVBoxLayout(rail)
-        left.setContentsMargins(16, 23, 16, 14)
-        left.setSpacing(3)
+        left.setContentsMargins(16, 24, 16, 16)
+        left.setSpacing(4)
         logo = QHBoxLayout()
         logo.setContentsMargins(6, 0, 1, 0)
         logo.setSpacing(8)
@@ -343,7 +349,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         logo.addWidget(self._label("AeroGet", "brand"))
         logo.addStretch()
         left.addLayout(logo)
-        left.addSpacing(14)
+        left.addSpacing(12)
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText("搜索文件名   Ctrl+F")
@@ -353,7 +359,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.find_action = self.search.addAction(QIcon(), QLineEdit.LeadingPosition)
         self.search.textChanged.connect(self.filter_all)
         left.addWidget(self.search)
-        left.addSpacing(10)
+        left.addSpacing(8)
         self.nav = []
         self.badges = []
         self.section = 0
@@ -390,22 +396,21 @@ class MainWindow(RecoveryControls, QMainWindow):
         for b in (self.btn_browser, self.btn_log, self.btn_restore, self.btn_config):
             b.setFixedHeight(36)
             left.addWidget(b)
-        left.addSpacing(10)
+        left.addSpacing(8)
         identity = QFrame()
         identity.setObjectName("identity")
         foot = QHBoxLayout(identity)
-        foot.setContentsMargins(12, 5, 6, 5)
-        foot.addWidget(self._label("AeroGet", "rowTitle"))
-        foot.addWidget(self._label("v1.3.0", "version"))
+        foot.setContentsMargins(8, 8, 0, 0)
+        foot.addWidget(self._label(f"v{DESKTOP_VERSION}", "version"))
         foot.addStretch()
         self.btn_theme = self._btn("", "sun", self.toggle_theme, tip="切换主题")
         foot.addWidget(self.btn_theme)
         left.addWidget(identity)
         layout.addWidget(rail)
 
-        body = QVBoxLayout()
-        body.setContentsMargins(28, 22, 28, 12)
-        body.setSpacing(15)
+        body = self.body_layout = QVBoxLayout()
+        body.setContentsMargins(24, 24, 24, 8)
+        body.setSpacing(16)
         layout.addLayout(body, 1)
         top = QHBoxLayout()
         self.heading = self._label("全部任务", "title")
@@ -414,16 +419,16 @@ class MainWindow(RecoveryControls, QMainWindow):
         body.addLayout(top)
         summary = QFrame()
         summary.setObjectName("card")
-        stats = QHBoxLayout(summary)
-        stats.setSpacing(20)
-        stats.setContentsMargins(22, 15, 22, 15)
+        stats = self.stats_layout = QHBoxLayout(summary)
+        stats.setSpacing(16)
+        stats.setContentsMargins(24, 16, 24, 16)
         vel = QVBoxLayout()
         vel.setSpacing(2)
-        vel.addWidget(self._label("实时下载速度", "dim"))
+        vel.addWidget(self._label("下载速度", "dim"))
         self.speed_label = self._label("0.0", "speed")
         self.unit_label = self._label("KB/s", "smallblue")
         num = QHBoxLayout()
-        num.setSpacing(7)
+        num.setSpacing(8)
         num.addWidget(self.speed_label)
         num.addWidget(self.unit_label, 0, Qt.AlignBaseline)
         num.addStretch()
@@ -439,7 +444,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         curve.setSpacing(2)
         self.graph = SpeedChart(self)
         self._live_speed = None
-        self.graph.setToolTip("最近 60 秒所有进行中任务的合计速度")
+        self.graph.format_speed = fmt_speed
         curve.addWidget(self.graph, 1)
         times = QHBoxLayout()
         times.addWidget(self._label("60 秒前", "muted"))
@@ -472,14 +477,14 @@ class MainWindow(RecoveryControls, QMainWindow):
 
         self._make_options()
         entry = QHBoxLayout()
-        entry.setSpacing(10)
+        entry.setSpacing(8)
         self.e_url = QLineEdit()
         self.e_url.setClearButtonEnabled(True)
         self.e_url.setObjectName("url")
-        self.e_url.setPlaceholderText("粘贴文件链接、视频链接或 BV 号，按 Enter 下载")
+        self.e_url.setPlaceholderText("粘贴文件链接、视频地址或 BV 号，按 Enter 下载")
         self.link_action = self.e_url.addAction(QIcon(), QLineEdit.LeadingPosition)
         self.e_url.returnPressed.connect(self.do_add)
-        self.btn_paste = self._btn(" 剪贴板", "clipboard", self.do_paste, "secondary", "从剪贴板添加并下载")
+        self.btn_paste = self._btn(" 粘贴下载", "clipboard", self.do_paste, "secondary", "从剪贴板添加并下载")
         self.batch_dialog = None
         self.btn_batch = self._btn(
             " 批量下载",
@@ -491,47 +496,49 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.btn_add = self._btn(" 添加下载", "add", self.do_add, "primary", "添加下载", "#FFFFFF")
         for w in (self.e_url, self.btn_paste, self.btn_batch, self.btn_add):
             w.setProperty("entry", True)
-            w.setFixedHeight(42)
+            w.setFixedHeight(40)
             entry.addWidget(w, 1 if w is self.e_url else 0)
         body.addLayout(entry)
 
         self.card = QFrame()
         self.card.setObjectName("card")
         queue = QVBoxLayout(self.card)
-        queue.setContentsMargins(1, 1, 1, 10)
+        queue.setContentsMargins(0, 0, 0, 8)
         queue.setSpacing(0)
-        toolbar = QHBoxLayout()
-        toolbar.setContentsMargins(6, 8, 6, 8)
-        toolbar.setSpacing(0)
+        self.action_pages = QStackedWidget()
+        self.action_pages.setFixedHeight(56)
+        browsing, selecting = QWidget(), QWidget()
+        self.action_pages.addWidget(browsing)
+        self.action_pages.addWidget(selecting)
+        queue.addWidget(self.action_pages)
+        toolbar = QHBoxLayout(selecting)
+        toolbar.setContentsMargins(16, 8, 8, 8)
+        toolbar.setSpacing(4)
         self.btn_start = self._btn("全部开始", "play", self.do_start_all, tint="accent")
         self.btn_pause = self._btn("全部暂停", "pause", self.do_pause_all)
         self.btn_resume = self._btn("继续", "play", self.toggle_selected, tip="暂停或继续所选任务")
         self.btn_retry = self._btn("重试", "retry", self.do_retry_selected, tip="重试所选任务")
-        self.btn_cancel = self._btn("取消", "cancel", self.confirm_cancel, tip="取消所选任务并删除临时文件")
+        self.btn_cancel = self._btn("取消下载", "cancel", self.confirm_cancel, tip="取消所选任务并删除临时文件")
         self.btn_remove = self._btn("移除", "trash", self.confirm_remove, "danger", "从列表移除所选任务")
         self.btn_open_task = self._btn("定位文件", "folder", self.do_open_selected_dir)
         self.btn_more = self._btn(
             "恢复操作", "link", self.more_actions, tip="更新地址、核实文件、更改代理或保存位置"
         )
         self.btn_detail = self._btn("详情", "info", self.show_selected)
-        for b in (self.btn_start, self.btn_pause):
-            toolbar.addWidget(b)
-        bar = QFrame()
-        bar.setObjectName("line")
-        bar.setFixedSize(1, 18)
-        toolbar.addSpacing(8)
-        toolbar.addWidget(bar)
-        toolbar.addSpacing(8)
-        for b in (self.btn_resume, self.btn_retry, self.btn_cancel, self.btn_remove):
-            toolbar.addWidget(b)
+        top.addWidget(self.btn_start)
+        top.addWidget(self.btn_pause)
+        self.selection_label = self._label("", "selection")
+        toolbar.addWidget(self.selection_label)
+        self.btn_clear = self._btn("", "cancel", lambda: self.table.clearSelection(), tip="取消选择 (Esc)")
+        toolbar.addWidget(self.btn_clear)
         toolbar.addStretch()
-        toolbar.addWidget(self.btn_more)
-        toolbar.addWidget(self.btn_detail)
-        toolbar.addWidget(self.btn_open_task)
-        queue.addLayout(toolbar)
-        filters = QHBoxLayout()
-        filters.setContentsMargins(0, 0, 0, 0)
-        filters.setSpacing(8)
+        self.selection_actions = (self.btn_resume, self.btn_retry, self.btn_more, self.btn_detail,
+                                  self.btn_open_task, self.btn_cancel, self.btn_remove)
+        for button in self.selection_actions:
+            toolbar.addWidget(button)
+        filters = QHBoxLayout(browsing)
+        filters.setContentsMargins(12, 8, 16, 8)
+        filters.setSpacing(4)
         self.type_filter = QComboBox()
         self.type_filter.setObjectName("task-type-filter")
         self.type_filter.setAccessibleName("按文件类型筛选")
@@ -550,17 +557,31 @@ class MainWindow(RecoveryControls, QMainWindow):
             ("大小：小到大", "size-asc"),
         ):
             self.task_sort.addItem(label, mode)
-        for caption, combo in (("文件类型", self.type_filter), ("排序", self.task_sort)):
-            label = self._label(caption, "muted")
-            label.setBuddy(combo)
-            filters.addWidget(label)
-            combo.setMinimumHeight(32)
-            filters.addWidget(combo)
+        self.category_group = QButtonGroup(self)
+        self.category_strip = QWidget()
+        strip = QHBoxLayout(self.category_strip)
+        strip.setContentsMargins(0, 0, 0, 0)
+        strip.setSpacing(4)
+        for i in range(self.type_filter.count()):
+            tab = QPushButton(self.type_filter.itemText(i) if i else "全部")
+            tab.setObjectName("category")
+            tab.setCursor(Qt.PointingHandCursor)
+            tab.setCheckable(True)
+            tab.setAccessibleName(self.type_filter.itemText(i))
+            self.category_group.addButton(tab, i)
+            strip.addWidget(tab)
+        self.category_group.button(0).setChecked(True)
+        self.category_group.idClicked.connect(self.type_filter.setCurrentIndex)
+        self.type_filter.currentIndexChanged.connect(lambda i: self.category_group.button(i).setChecked(True))
+        filters.addWidget(self.category_strip)
+        filters.addWidget(self.type_filter)
+        self.type_filter.hide()
+        filters.addStretch()
+        filters.addWidget(self.task_sort)
         self.visible_tasks = self._label("显示 0 项", "muted")
         self.visible_tasks.setAccessibleName("当前显示任务数量")
-        top.insertSpacing(1, 7)
+        top.insertSpacing(1, 8)
         top.insertWidget(2, self.visible_tasks)
-        top.addLayout(filters)
         self.table = QTableWidget(0, 6)
         self.table.setSortingEnabled(False)
         self._visual_sort_timer = QTimer(self)
@@ -573,7 +594,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.table.model().rowsRemoved.connect(self._queue_visual_sort)
         self.table.setHorizontalHeaderLabels(["  文件名称", "大小", "下载进度", "速度", "剩余时间", "状态"])
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(57)
+        self.table.verticalHeader().setDefaultSectionSize(56)
         self.table.setAccessibleName("下载任务表")
         self.table.setShowGrid(False)
         self.table.setMouseTracking(True)
@@ -588,7 +609,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         hh = self.table.horizontalHeader()
         hh.setDefaultAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         hh.setMinimumSectionSize(65)
-        hh.setFixedHeight(38)
+        hh.setFixedHeight(36)
         hh.setSectionResizeMode(0, QHeaderView.Stretch)
         for col, width in ((1, 98), (2, 174), (3, 116), (4, 92), (5, 99)):
             self.table.setColumnWidth(col, width)
@@ -602,7 +623,7 @@ class MainWindow(RecoveryControls, QMainWindow):
         place.addStretch()
         self.empty_icon = QLabel()
         self.empty_text = self._label("还没有下载任务", "strong")
-        self.empty_hint = self._label("在上方粘贴链接，或把链接拖到窗口中", "dim")
+        self.empty_hint = self._label("粘贴链接或拖到这里，即可开始下载", "dim")
         for v in (self.empty_icon, self.empty_text, self.empty_hint):
             place.addWidget(v, 0, Qt.AlignCenter)
         place.addStretch()
@@ -629,6 +650,7 @@ class MainWindow(RecoveryControls, QMainWindow):
             ("Ctrl+F", self.search.setFocus),
             ("Ctrl+L", self.e_url.setFocus),
             ("Delete", self.confirm_remove),
+            ("Esc", self.table.clearSelection),
         ):
             key = QShortcut(QKeySequence(seq), self.table if seq == "Delete" else self)
             if seq == "Delete":
@@ -645,7 +667,6 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.setCentralWidget(self.workspace_scroll)
         self.appearance.changed.connect(self._appearance_changed)
         self._set_theme()
-        self.update_buttons()
         self.e_url.setFocus()
 
     def resizeEvent(self, event):
@@ -653,12 +674,23 @@ class MainWindow(RecoveryControls, QMainWindow):
         if not hasattr(self, "workspace_scroll"):
             return
         self._fit_navigation()
+        short = self.height() < 660
+        if short != getattr(self, "_short", None):
+            self._short = short
+            self.body_layout.setSpacing(8 if short else 16)
+            self.body_layout.setContentsMargins(24, 12 if short else 24, 24, 8)
+            inset = 8 if short else 16
+            self.stats_layout.setContentsMargins(24, inset, 24, inset)
+            self.action_pages.setFixedHeight(48 if short else 56)
+            self.table.verticalHeader().setDefaultSectionSize(44 if short else 56)
         compact = self.width() < 1080
         if compact == getattr(self, "_compact", None):
             return
         self._compact = compact
+        self.type_filter.setVisible(compact)
+        self.category_strip.setVisible(not compact)
         self.e_url.setPlaceholderText("粘贴链接或 BV 号，按 Enter 下载" if compact else
-                                      "粘贴文件链接、视频链接或 BV 号，按 Enter 下载")
+                                      "粘贴文件链接、视频地址或 BV 号，按 Enter 下载")
         for btn, caption in ((self.btn_more, "恢复操作"), (self.btn_detail, "详情"),
                              (self.btn_open_task, "定位文件")):
             btn.setText("" if compact else caption)
@@ -666,7 +698,7 @@ class MainWindow(RecoveryControls, QMainWindow):
             self.table.setColumnWidth(col, narrow if compact else normal)
 
     def _fit_navigation(self):
-        height = max(32, min(43, (self.height() - 235) // 10))
+        height = max(32, min(44, (self.height() - 224) // 10))
         for btn in (*self.nav, self.btn_browser, self.btn_log, self.btn_restore, self.btn_config):
             btn.setFixedHeight(height)
 
@@ -1019,11 +1051,11 @@ class MainWindow(RecoveryControls, QMainWindow):
         self.speed_label.setText(value)
         self.unit_label.setText(unit)
         peak = max(self.graph.values)
-        self.peak_label.setText("近 60 秒峰值  " + (fmt_speed(peak) if peak else "—"))
+        self.peak_label.setText("峰值   " + (fmt_speed(peak) if peak else "—"))
         row_count = self.table.rowCount()
         visible = sum(not self.table.isRowHidden(i) for i in range(row_count))
         show = visible == 0
-        count_text = f"显示 {visible} / {row_count} 项" if visible != row_count else f"显示 {visible} 项"
+        count_text = f"{visible} / {row_count} 项" if visible != row_count else f"{visible} 项"
         if self.visible_tasks.text() != count_text:
             self.visible_tasks.setText(count_text)
         self.empty.setVisible(show)
@@ -1039,7 +1071,7 @@ class MainWindow(RecoveryControls, QMainWindow):
                 self.empty_hint.setText("点击左侧「全部任务」查看完整列表")
             else:
                 self.empty_text.setText("还没有下载任务")
-                self.empty_hint.setText("在上方粘贴链接，或把链接拖到窗口中")
+                self.empty_hint.setText("粘贴链接或拖到这里，即可开始下载")
         self.btn_start.setEnabled(any(it.status in ("排队", "已暂停", "失败") + recovery.WAITING for it in self.items))
         self.btn_pause.setEnabled(
             any(it.status in recovery.ACTIVE + recovery.WAITING + ("排队",) for it in self.items)
@@ -1055,14 +1087,17 @@ class MainWindow(RecoveryControls, QMainWindow):
         selected = [self.items[r] for r in rows if r < len(self.items)]
         active = any(it.status in recovery.ACTIVE + recovery.WAITING + ("排队",) and not (it.media and it.status=="校验中") for it in selected)
         self.btn_resume.setText("暂停" if active else "继续")
+        self.btn_resume.setAccessibleName("暂停所选任务" if active else "继续所选任务")
         self.btn_resume.setIcon(QIcon(self.icon_pix("pause" if active else "play")))
+        self.btn_resume.setToolTip(self.btn_resume.accessibleName())
         self.btn_resume.setEnabled(
             active or any(it.status == "已暂停" and (it.atask is None or self._suspended(it)) for it in selected)
         )
         self.btn_retry.setEnabled(
             any(it.status in recovery.ISSUES + recovery.WAITING and it.atask is None for it in selected)
         )
-        self.btn_more.setEnabled(bool(self._one_stopped()))
+        count = len(self._selected_rows(include_edge=True))
+        self.btn_more.setEnabled(count == 1 and bool(self._one_stopped()))
         self.btn_more.setToolTip(
             "更新地址、核实文件、更改代理或保存位置"
             if self.btn_more.isEnabled()
@@ -1070,9 +1105,17 @@ class MainWindow(RecoveryControls, QMainWindow):
         )
         self.btn_cancel.setEnabled(any(it.status not in ("完成", "已取消") for it in selected))
         self.btn_remove.setEnabled(bool(selected))
-        visible_selection = bool(self._selected_rows(include_edge=True))
-        self.btn_detail.setEnabled(visible_selection)
-        self.btn_open_task.setEnabled(visible_selection)
+        self.btn_detail.setEnabled(count == 1)
+        self.btn_open_task.setEnabled(count == 1)
+        self.action_pages.setCurrentIndex(int(count > 0))
+        if count:
+            edge_count = count - len(rows)
+            message = f"已选 {count} 项"
+            if edge_count and count > 1:
+                message += f" · {edge_count} 项由 Edge 管理"
+            self.selection_label.setText(message)
+        for button in self.selection_actions:
+            button.setVisible(count > 0 and button.isEnabled())
 
     def toggle_selected(self):
         indices = self._selected_rows()
@@ -1398,6 +1441,8 @@ class MainWindow(RecoveryControls, QMainWindow):
                     Qt.UserRole, 1.0 if it.status == "完成" else (it.fraction if it.media else (it.done / it.total if it.total else None))
                 )
                 cell.setToolTip((it.media_note+" · " if it.media_note else "") + fmt_bytes(it.done) + " / " + (fmt_bytes(it.total) if it.total else "未知"))
+            elif c in (1, 3, 4):
+                cell.setToolTip(v)
             elif c == 5:
                 cell.setToolTip(routes.MODES[routes.mode_of(it.proxy)] + "\n" + (it.media_note if pending else it.error or it.status))
         self.filter_row(row)

@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from .visuals import number_font
+
 
 def measured_bps(value) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -106,14 +108,43 @@ class SpeedTimeline:
 
 
 class SpeedChart(QWidget):
-    """Drop-in replacement for Sparkline(parent); .sample and .values remain."""
+    """Sixty-second download history with a cursor snapped to real observations."""
     def __init__(self, parent=None, *, window_seconds=60.0, clock=time.monotonic):
         super().__init__(parent)
         self.timeline = SpeedTimeline(window_seconds, clock=clock)
         self.byte_sampler = IntervalRateSampler(clock=clock)
-        self.setMinimumSize(100, 60)
+        self.setMinimumSize(124, 60)
         self.setAccessibleName("真实下载速度曲线")
-        self.setToolTip("按真实观测时间绘制聚合下载速度；没有观测的时段留空。")
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CrossCursor)
+        self._cursor_x = None
+        self.format_speed = lambda bps: _bytes(bps) + "/s"
+
+    def mouseMoveEvent(self, event):
+        self._cursor_x = event.position().x()
+        self.update()
+
+    def leaveEvent(self, event):
+        self._cursor_x = None
+        self.update()
+        super().leaveEvent(event)
+
+    def sample_at(self, x, now):
+        """Never bridge gaps or return a sample from an unrelated run."""
+        bounds = self.plot_bounds()
+        if x is None or bounds.width() <= 0 or not bounds.left() <= x <= bounds.right():
+            return None
+        target = now - (bounds.right() - x) * self.timeline.window / bounds.width()
+        for group in self.timeline.runs(now):
+            if group[0].at <= target <= group[-1].at:
+                return min(group, key=lambda s: abs(s.at - target))
+            if math.isclose(group[-1].at, target, rel_tol=0, abs_tol=1e-7):
+                return group[-1]
+        return None
+
+    def plot_bounds(self):
+        return QRectF(self.rect()).adjusted(6, 5, -6, -5)
+
 
     @property
     def values(self) -> tuple[float, ...]:
@@ -140,7 +171,7 @@ class SpeedChart(QWidget):
         edge = QColor(colors.get("border", self.palette().mid().color()))
         ink = QColor(colors.get("accent", self.palette().highlight().color()))
         area_color = QColor(colors.get("blue", ink))
-        bounds = QRectF(self.rect()).adjusted(6, 5, -6, -5)
+        bounds = self.plot_bounds()
         if bounds.width() <= 0 or bounds.height() <= 0:
             return
         p.setPen(QPen(edge, 1.0, Qt.PenStyle.DotLine))
@@ -151,6 +182,9 @@ class SpeedChart(QWidget):
         now = self.timeline.clock()
         groups = self.timeline.runs(now)
         peak = max((s.bps for group in groups for s in group), default=0.0)
+        hovered = self.sample_at(self._cursor_x, now)
+        maximum = None
+        cursor = None
         scale = max(1.0, peak)
         start = now - self.timeline.window
         for group in groups:
@@ -159,6 +193,11 @@ class SpeedChart(QWidget):
                         bounds.bottom() - bounds.height() * (.90 * (s.bps / scale)))
                 for s in group
             ]
+            for sample, point in zip(group, points):
+                if sample is hovered:
+                    cursor = point
+                if peak and sample.bps == peak:
+                    maximum = point
             if len(points) > 1:
                 line = QPainterPath(points[0])
                 for point in points[1:]:
@@ -169,7 +208,7 @@ class SpeedChart(QWidget):
                 fill.closeSubpath()
                 grad = QLinearGradient(0, bounds.top(), 0, bounds.bottom())
                 dark = QColor(area_color)
-                dark.setAlpha(82)
+                dark.setAlpha(65)
                 clear = QColor(area_color)
                 clear.setAlpha(6)
                 grad.setColorAt(0, dark)
@@ -180,6 +219,40 @@ class SpeedChart(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(ink)
             p.drawEllipse(points[-1], 2.7, 2.7)
+
+        panel = QColor(colors.get("panel", self.palette().window().color()))
+        if maximum is not None:
+            p.setPen(QPen(ink, 1.6))
+            p.setBrush(panel)
+            p.drawEllipse(maximum, 3.2, 3.2)
+        if cursor is None:
+            return
+        p.setPen(QPen(ink, 1, Qt.DashLine))
+        p.drawLine(QPointF(cursor.x(), bounds.top()), QPointF(cursor.x(), bounds.bottom()))
+        p.setPen(QPen(panel, 1.5))
+        p.setBrush(ink)
+        p.drawEllipse(cursor, 4, 4)
+        font = number_font(self.font())
+        font.setPixelSize(12)
+        p.setFont(font)
+        ago = round(now - hovered.at)
+        time_text = f"{ago} 秒前" if ago else "现在"
+        speed = self.format_speed(hovered.bps)
+        text = f"{time_text}   {speed}"
+        metrics = p.fontMetrics()
+        if metrics.horizontalAdvance(text) + 16 > self.width():
+            text = speed
+        width = min(self.width() - 2, metrics.horizontalAdvance(text) + 16)
+        x = cursor.x() + 10
+        if x + width > self.width():
+            x = max(1, cursor.x() - width - 10)
+        y = self.height() - 28 if cursor.y() < bounds.center().y() else 2
+        box = QRectF(x, y, width, 26)
+        p.setPen(QPen(edge, 1))
+        p.setBrush(panel)
+        p.drawRoundedRect(box, 6, 6)
+        p.setPen(QColor(colors.get("text", self.palette().text().color())))
+        p.drawText(box, Qt.AlignCenter, text)
 
 
 @dataclass(frozen=True, slots=True)
